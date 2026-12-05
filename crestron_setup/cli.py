@@ -22,6 +22,7 @@ except ImportError:
 import questionary
 from rich.console import Console
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.spinner import Spinner
 from rich.table import Table
@@ -866,7 +867,7 @@ def _show_parallel_summary(
             for j in range(len(dr.tracker.statuses) - 1, -1, -1):
                 s = dr.tracker.statuses[j]
                 if s in ("ok", "fail", "skip"):
-                    detail = dr.tracker.details[j] or dr.tracker.phases[j]
+                    detail = escape(dr.tracker.details[j] or dr.tracker.phases[j])
                     if s == "fail":
                         detail = f"[red]{detail}[/red]"
                     break

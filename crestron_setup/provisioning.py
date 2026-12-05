@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 
 from rich.console import Console
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.spinner import Spinner
 from rich.table import Table
@@ -31,7 +32,16 @@ from .firmware import (
     version_compare,
 )
 from .models import CommonSettings, Config, Device, resolve_profile, ResolvedProfile
-from .ssh import CrestronFirstBoot, CrestronSSH, check_ssh_ready, sftp_upload
+from .ssh import (
+    CommandError,
+    ConnectionLost,
+    CrestronFirstBoot,
+    CrestronSSH,
+    PromptTimeout,
+    check_ssh_ready,
+    reply_error,
+    sftp_upload,
+)
 from .timezones import timezone_label
 
 PHASE_NAMES = [
@@ -42,6 +52,50 @@ PHASE_NAMES = [
     "Reboot",
     "Firmware Upload",
 ]
+
+
+# Commands whose failure is reported but does not fail the run: a time sync
+# needs the NTP server to be reachable from where the device sits today, and
+# registering a key that is already registered is not a fault.
+_BEST_EFFORT_VERBS = ("SNTP SYNC", "ADDPUBKEYTOUSER")
+
+# Changing a web port restarts the web server before the prompt returns.
+_SLOW_VERBS = ("WEBPORT", "SECUREWEBPORT")
+_COMMAND_TIMEOUT = 30
+_SLOW_COMMAND_TIMEOUT = 90
+
+
+def _command_timeout(command: str) -> int:
+    """How long to wait for the prompt after ``command``."""
+    verb = command.split(None, 1)[0].upper() if command.strip() else ""
+    return _SLOW_COMMAND_TIMEOUT if verb in _SLOW_VERBS else _COMMAND_TIMEOUT
+
+
+def _is_best_effort(command: str) -> bool:
+    return command.upper().startswith(_BEST_EFFORT_VERBS)
+
+
+def _send_checked(ssh: CrestronSSH, command: str) -> str:
+    """Send ``command`` and raise CommandError if the device rejects it."""
+    reply = ssh.send_command(command, timeout=_command_timeout(command))
+    if reply_error(reply):
+        raise CommandError(command, reply)
+    return reply
+
+
+def _send_expecting_drop(ssh: CrestronSSH, command: str) -> bool:
+    """Send a command that may cut the session, such as an address change.
+
+    Returns True if the session is still usable afterwards.  A rejected
+    command still raises CommandError.
+    """
+    try:
+        reply = ssh.send_command(command, timeout=20)
+    except (PromptTimeout, ConnectionLost, OSError):
+        return False
+    if reply_error(reply):
+        raise CommandError(command, reply)
+    return True
 
 
 def _resolve_pubkey(pubkey_file: str) -> Path | None:
@@ -151,7 +205,8 @@ class _StepTracker:
             status = self.statuses[i]
             detail = self.details[i]
             num = f"{i + 1}."
-            detail_suffix = f"  [dim]{detail}[/dim]" if detail else ""
+            # Details carry device replies and exception text: never markup.
+            detail_suffix = f"  [dim]{escape(detail)}[/dim]" if detail else ""
 
             if status == "active":
                 icon: object = self._spinner if animated else "●"
@@ -389,6 +444,8 @@ def _run_provisioning_inner(
                 label = ec.label or ec.command
                 commands.append((ec.command, label))
 
+        rejected: list[str] = []
+        warnings: list[str] = []
         try:
             with CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth) as ssh:
                 model_name = ssh.model
@@ -397,7 +454,14 @@ def _run_provisioning_inner(
                 for i, (cmd, desc) in enumerate(commands):
                     tracker.details[2] = f"{desc} ({i + 1}/{len(commands)})"
                     live.update(tracker)
-                    ssh.send_command(cmd)
+                    reply = ssh.send_command(cmd, timeout=_command_timeout(cmd))
+                    error = reply_error(reply)
+                    if not error:
+                        continue
+                    # The device is still at its prompt, so the remaining
+                    # settings are sent; the run is failed at the end.
+                    note = f"{cmd.split(None, 1)[0]}: {error}"
+                    (warnings if _is_best_effort(cmd) else rejected).append(note)
 
                 tracker.details[2] = "Reading version info…"
                 live.update(tracker)
@@ -416,9 +480,27 @@ def _run_provisioning_inner(
             time.sleep(2)
             return False
 
-        detail = f"{len(commands)} settings applied"
         if model_name:
             device.model = model_name
+        if warnings:
+            results["warnings"] = "\n".join(warnings)
+        if rejected:
+            # Stop here: rebooting or changing the address on top of a
+            # half-applied configuration only hides what went wrong.
+            results["rejected_commands"] = "\n".join(rejected)
+            tracker.fail(
+                2,
+                f"{len(rejected)} of {len(commands)} rejected — {rejected[0]}",
+            )
+            live.update(tracker)
+            time.sleep(2)
+            return False
+
+        applied = len(commands) - len(warnings)
+        detail = f"{applied} settings applied"
+        if warnings:
+            detail += f", {len(warnings)} warning(s)"
+        if model_name:
             detail = f"{model_name} — {detail}"
         if resolved and resolved.name != "default":
             detail += f" (profile: {resolved.name})"
@@ -437,13 +519,13 @@ def _run_provisioning_inner(
             try:
                 with CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth) as ssh:
                     if net.hostname:
-                        ssh.send_command(f"HOSTNAME {net.hostname}")
-                    ssh.send_command("DHCP 0 ON /now")
-                    # Confirm via IPCONFIG
-                    tracker.details[3] = "Verifying…"
-                    live.update(tracker)
-                    ip_output = ssh.send_command("IPCONFIG /ALL", timeout=10)
-                    results["ip_config"] = ip_output
+                        _send_checked(ssh, f"HOSTNAME {net.hostname}")
+                    # A new lease can move the device and cut this session.
+                    if _send_expecting_drop(ssh, "DHCP 0 ON /now"):
+                        tracker.details[3] = "Verifying…"
+                        live.update(tracker)
+                        results["ip_config"] = ssh.send_command(
+                            "IPCONFIG /ALL", timeout=20)
                 detail = "DHCP enabled"
                 if net.hostname:
                     detail += f" — hostname: {net.hostname}"
@@ -473,23 +555,24 @@ def _run_provisioning_inner(
                     for i, (cmd, desc) in enumerate(net_cmds):
                         tracker.details[3] = f"{desc} ({i + 1}/{total})"
                         live.update(tracker)
-                        ssh.send_command(cmd)
+                        # A rejected address must stop the run here, before
+                        # DHCP is switched off underneath it.
+                        _send_checked(ssh, cmd)
 
                     for i, dns in enumerate(net.dns_servers):
                         tracker.details[3] = f"DNS → {dns} ({len(net_cmds) + i + 1}/{total})"
                         live.update(tracker)
-                        ssh.send_command(f"ADDDNS {dns}")
+                        _send_checked(ssh, f"ADDDNS {dns}")
 
-                    # Disable DHCP last — activates all pending static settings
+                    # Disable DHCP last — activates all pending static settings.
+                    # The address change normally cuts this session.
                     tracker.details[3] = f"Disabling DHCP ({total}/{total})"
                     live.update(tracker)
-                    ssh.send_command("DHCP 0 OFF /now")
-
-                    # Confirm via IPCONFIG
-                    tracker.details[3] = "Verifying…"
-                    live.update(tracker)
-                    ip_output = ssh.send_command("IPCONFIG /ALL", timeout=10)
-                    results["ip_config"] = ip_output
+                    if _send_expecting_drop(ssh, "DHCP 0 OFF /now"):
+                        tracker.details[3] = "Verifying…"
+                        live.update(tracker)
+                        results["ip_config"] = ssh.send_command(
+                            "IPCONFIG /ALL", timeout=20)
 
                 # After static IP change the host may have moved
                 if net.ip_address:
@@ -938,6 +1021,16 @@ def _show_results(
     )
     console.print()
 
+    for key, heading, style in (
+        ("rejected_commands", "Rejected by the device", "red"),
+        ("warnings", "Warnings", "yellow"),
+    ):
+        if results.get(key):
+            console.print(f"[bold {style}]{heading}:[/bold {style}]")
+            for line in results[key].splitlines():
+                console.print(f"  • {escape(line)}")
+            console.print()
+
     if success:
         info = Table.grid(padding=(0, 2))
         info.add_column(style="bold")
@@ -962,7 +1055,7 @@ def _show_results(
             console.print(info)
             console.print()
             console.print("[bold]Network Configuration:[/bold]")
-            console.print(results["ip_config"])
+            console.print(escape(results["ip_config"]))
         else:
             console.print(info)
         console.print()
@@ -1508,7 +1601,8 @@ def upload_program(
 
             try:
                 with CrestronSSH(host, username, password, use_key_auth=use_key_auth) as ssh:
-                    ssh.send_command(f"PROGLOAD -P:{slot_str}", timeout=30)
+                    ssh.send_command(f"PROGLOAD -P:{slot_str}", timeout=120,
+                                     check=True)
                     tracker.ok(1, f"Slot {slot_str} loaded")
                     success = True
             except Exception as e:
@@ -1582,14 +1676,14 @@ class _ParallelDisplay:
                     active_detail = tracker.phases[i]
                     d = tracker.details[i]
                     if d:
-                        active_detail += f" — {d}"
+                        active_detail += f" — {escape(d)}"
                     break
                 elif s == "fail":
                     overall = "fail"
                     active_detail = tracker.phases[i]
                     d = tracker.details[i]
                     if d:
-                        active_detail += f" — {d}"
+                        active_detail += f" — {escape(d)}"
                     break
             if overall == "pending" and all(
                 s in ("ok", "skip") for s in tracker.statuses
@@ -1857,14 +1951,28 @@ def apply_common_settings(
                     [c for c, _ in cmds], current_dns,
                 )
 
+            rejected: list[str] = []
+            warnings: list[str] = []
             for cmd, _label in cmds:
-                ssh.send_command(cmd, timeout=20)
+                reply = ssh.send_command(cmd, timeout=_command_timeout(cmd))
+                error = reply_error(reply)
+                if error:
+                    note = f"{cmd.split(None, 1)[0]}: {error}"
+                    (warnings if _is_best_effort(cmd) else rejected).append(note)
 
-            detail = f"{len(cmds)} command(s) applied"
+            sent = [c for c, _ in cmds]
+            if rejected:
+                return SettingsPushResult(
+                    host, False,
+                    f"{len(rejected)} of {len(cmds)} rejected — {rejected[0]}"[:110],
+                    sent, current_dns,
+                )
+
+            detail = f"{len(cmds) - len(warnings)} command(s) applied"
+            if warnings:
+                detail += f", warning — {warnings[0]}"
             if settings.needs_reboot:
                 detail += " (reboot needed for FIPS)"
-            return SettingsPushResult(
-                host, True, detail, [c for c, _ in cmds], current_dns,
-            )
+            return SettingsPushResult(host, True, detail[:110], sent, current_dns)
     except Exception as e:
-        return SettingsPushResult(host, False, str(e)[:70])
+        return SettingsPushResult(host, False, str(e)[:110])
