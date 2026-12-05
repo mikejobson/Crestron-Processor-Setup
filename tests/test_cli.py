@@ -13,7 +13,7 @@ def _stub_check(monkeypatch, fn):
 
 
 def test_states_are_written_back_onto_the_devices(monkeypatch):
-    _stub_check(monkeypatch, lambda host, budget=10.0: host == "10.0.0.2")
+    _stub_check(monkeypatch, lambda host, budget=10.0, web_ports=(): host == "10.0.0.2")
     devices = [Device(ip="10.0.0.1"), Device(ip="10.0.0.2"), Device(ip="10.0.0.3")]
 
     cli._check_first_boot_states(devices, Config())
@@ -22,7 +22,7 @@ def test_states_are_written_back_onto_the_devices(monkeypatch):
 
 
 def test_devices_are_checked_in_parallel(monkeypatch):
-    _stub_check(monkeypatch, lambda host, budget=10.0: time.sleep(0.2) or False)
+    _stub_check(monkeypatch, lambda host, budget=10.0, web_ports=(): time.sleep(0.2) or False)
     devices = [Device(ip=f"10.0.0.{i}") for i in range(1, 17)]
 
     start = time.monotonic()
@@ -35,7 +35,8 @@ def test_devices_are_checked_in_parallel(monkeypatch):
 def test_config_budget_and_workers_are_passed_through(monkeypatch):
     seen: dict = {}
 
-    def _batch(hosts, budget=None, max_workers=None, on_result=None):
+    def _batch(hosts, budget=None, max_workers=None, on_result=None,
+               web_ports=()):
         seen.update(hosts=list(hosts), budget=budget, max_workers=max_workers)
         return {h: False for h in hosts}
 
@@ -53,7 +54,7 @@ def test_config_budget_and_workers_are_passed_through(monkeypatch):
 def test_a_host_is_only_probed_once_for_duplicate_devices(monkeypatch):
     probed: list[str] = []
     _stub_check(monkeypatch,
-                lambda host, budget=10.0: probed.append(host) or True)
+                lambda host, budget=10.0, web_ports=(): probed.append(host) or True)
     devices = [Device(ip="10.0.0.1"), Device(ip="10.0.0.1", hostname="dupe")]
 
     cli._check_first_boot_states(devices, Config())
@@ -66,7 +67,7 @@ def test_a_host_is_only_probed_once_for_duplicate_devices(monkeypatch):
 def test_hostname_is_used_when_no_ip_is_known(monkeypatch):
     probed: list[str] = []
     _stub_check(monkeypatch,
-                lambda host, budget=10.0: probed.append(host) or False)
+                lambda host, budget=10.0, web_ports=(): probed.append(host) or False)
 
     cli._check_first_boot_states([Device(ip="", hostname="proc.local")], Config())
 
@@ -76,7 +77,7 @@ def test_hostname_is_used_when_no_ip_is_known(monkeypatch):
 def test_addressless_devices_are_skipped(monkeypatch):
     probed: list[str] = []
     _stub_check(monkeypatch,
-                lambda host, budget=10.0: probed.append(host) or True)
+                lambda host, budget=10.0, web_ports=(): probed.append(host) or True)
     devices = [Device(ip=""), Device(ip="10.0.0.1")]
 
     cli._check_first_boot_states(devices, Config())

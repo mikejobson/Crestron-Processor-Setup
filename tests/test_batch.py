@@ -197,6 +197,7 @@ def batch_flow(monkeypatch):
 
     monkeypatch.setattr(cli, "_run_parallel_batch", fake_run)
     monkeypatch.setattr(cli, "_show_parallel_summary", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_check_first_boot_states", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_header", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_pause", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_prompt_credentials", lambda *a, **k: ("shared", "SharedPw"))

@@ -144,7 +144,7 @@ def test_batch_runs_concurrently(monkeypatch):
     """32 hosts x 0.2s must finish in far less than the serial 6.4s."""
     monkeypatch.setattr(
         CrestronFirstBoot, "check_first_boot",
-        staticmethod(lambda host, budget=1.0: time.sleep(0.2) or host.endswith(".7")),
+        staticmethod(lambda host, budget=1.0, web_ports=(): time.sleep(0.2) or host.endswith(".7")),
     )
     hosts = [f"10.0.0.{i}" for i in range(1, 33)]
 
@@ -161,7 +161,7 @@ def test_batch_runs_concurrently(monkeypatch):
 
 def test_batch_reports_every_result_through_callback(monkeypatch):
     monkeypatch.setattr(CrestronFirstBoot, "check_first_boot",
-                        staticmethod(lambda host, budget=1.0: host == "b"))
+                        staticmethod(lambda host, budget=1.0, web_ports=(): host == "b"))
     seen: list[tuple[str, bool]] = []
 
     results = CrestronFirstBoot.check_first_boot_batch(
@@ -175,7 +175,7 @@ def test_batch_deduplicates_hosts_and_ignores_blanks(monkeypatch):
     seen: list[str] = []
     monkeypatch.setattr(
         CrestronFirstBoot, "check_first_boot",
-        staticmethod(lambda host, budget=1.0: seen.append(host) or False),
+        staticmethod(lambda host, budget=1.0, web_ports=(): seen.append(host) or False),
     )
 
     results = CrestronFirstBoot.check_first_boot_batch(
@@ -186,7 +186,7 @@ def test_batch_deduplicates_hosts_and_ignores_blanks(monkeypatch):
 
 
 def test_batch_survives_a_worker_exception(monkeypatch):
-    def boom(host, budget=1.0):
+    def boom(host, budget=1.0, web_ports=()):
         if host == "bad":
             raise RuntimeError("probe blew up")
         return True
@@ -202,7 +202,7 @@ def test_batch_is_bounded_by_an_overall_deadline(monkeypatch):
     """A wedged host is reported False instead of hanging the batch."""
     monkeypatch.setattr(
         CrestronFirstBoot, "check_first_boot",
-        staticmethod(lambda host, budget=1.0:
+        staticmethod(lambda host, budget=1.0, web_ports=():
                      time.sleep(60) if host == "wedged" else False),
     )
 

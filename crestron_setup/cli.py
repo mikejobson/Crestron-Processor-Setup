@@ -37,6 +37,7 @@ from .provisioning import (
     _ParallelDisplay,
     _StepTracker,
     _show_dry_run_results,
+    first_boot_web_ports,
     provision_device,
     restore_device,
     upload_program,
@@ -440,6 +441,7 @@ def _check_first_boot_states(devices: list[Device], config: Config) -> None:
         def _on_result(host: str, is_first_boot: bool) -> None:
             for dev in by_host.get(host, ()):
                 dev.is_first_boot = is_first_boot
+                dev.first_boot_checked = True
             progress["done"] += len(by_host.get(host, ()))
             if is_first_boot:
                 first_boot.append(host)
@@ -451,6 +453,7 @@ def _check_first_boot_states(devices: list[Device], config: Config) -> None:
             budget=config.discovery_probe_timeout,
             max_workers=config.discovery_probe_workers,
             on_result=_on_result,
+            web_ports=first_boot_web_ports(config),
         )
 
 
@@ -975,7 +978,9 @@ def _flow_manual_setup(config: Config) -> None:
     # Quick first-boot check
     with console.status("Checking first-boot state…", spinner="dots"):
         device.is_first_boot = CrestronFirstBoot.check_first_boot(
-            host, budget=config.discovery_probe_timeout)
+            host, budget=config.discovery_probe_timeout,
+            web_ports=first_boot_web_ports(config))
+        device.first_boot_checked = True
     if device.is_first_boot:
         console.print("[cyan][INFO][/cyan] Device appears to be in first-boot mode.")
 
@@ -1115,6 +1120,10 @@ def _flow_batch_provision(config: Config) -> Config:
     action = "dry_run" if mode == "dry_run" else "provision"
     if action == "provision" and not _confirm_provision(len(devices)):
         return config
+
+    # Know which devices are factory-fresh before anyone logs in: the
+    # account is created only where first boot was positively detected.
+    _check_first_boot_states(devices, config)
 
     # Run in parallel using existing infrastructure
     device_results = _run_parallel_batch(

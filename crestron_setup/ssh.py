@@ -122,6 +122,13 @@ def redact_command(command: str) -> str:
 # for throughput rather than patience: a cheap TCP reachability probe gates
 # each expensive handshake, and the whole check is bounded by a per-device
 # time budget so one unresponsive device cannot stall a large batch.
+# What a login attempt told us.  Callers must not treat "refused" and
+# "unreachable" alike: a refused login must never be retried in a loop (every
+# retry counts toward the device's lockout), an unreachable one may be.
+LOGIN_OK = "ok"
+LOGIN_REFUSED = "refused"
+LOGIN_UNREACHABLE = "unreachable"
+
 PORT_PROBE_TIMEOUT = 1.5        # TCP connect probe before a real handshake
 FIRST_BOOT_BUDGET = 10.0        # Per-device wall-clock budget (seconds)
 FIRST_BOOT_HTTPS_TIMEOUT = 4.0  # Max time for the web UI check
@@ -329,8 +336,17 @@ class CrestronFirstBoot:
                            console: Console | None = None) -> bool:
         """Attempt first-boot account creation.
 
-        Returns True if account was created successfully.
+        Returns True if account was created successfully.  Each prompt must
+        actually appear before its answer is typed: a password is never sent
+        into a session that has not asked for one.
         """
+        # An empty answer at Password: would either be refused or, worse,
+        # create an administrator with no password.
+        if not new_user or not new_pass:
+            return False
+        if any(c in new_user + new_pass for c in "\r\n\x00"):
+            return False
+
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         try:
@@ -339,46 +355,46 @@ class CrestronFirstBoot:
                 timeout=CONNECT_TIMEOUT, look_for_keys=False, allow_agent=False,
             )
         except (paramiko.AuthenticationException, paramiko.SSHException, OSError):
+            client.close()
             return False
 
-        channel = client.invoke_shell(width=200, height=50)
-        channel.settimeout(30)
-
+        channel = None
         try:
+            channel = client.invoke_shell(width=200, height=50)
+            channel.settimeout(30)
+
             output = _read_until(channel, [b"Username:", b">"], timeout=15)
-            if b"Username:" not in output:
+            if b"username:" not in output.lower():
                 # Got a regular prompt — not first boot
-                channel.close()
-                client.close()
                 return False
 
-            # Send new username
             channel.sendall(new_user.encode() + b"\r")
-            _read_until(channel, [b"Password:"], timeout=10)
+            _expect(channel, [b"Password:"], timeout=10)
 
-            # Send new password
             channel.sendall(new_pass.encode() + b"\r")
-            _read_until(channel, [b"Verify password:", b"Verify Password:"], timeout=10)
+            _expect(channel, [b"Verify password:"], timeout=10)
 
-            # Confirm password
             channel.sendall(new_pass.encode() + b"\r")
             result = _read_until(channel, [b"successfully", b"error", b">"], timeout=15)
 
             success = b"successfully" in result.lower()
             if success and console:
-                console.print(f"[green][OK][/green] Admin account '{new_user}' created.")
+                console.print(
+                    f"[green][OK][/green] Admin account '{escape(new_user)}' created.")
             return success
         except Exception:
             return False
         finally:
             try:
-                channel.close()
+                if channel is not None:
+                    channel.close()
             except Exception:
                 pass
             client.close()
 
     @staticmethod
-    def check_first_boot(host: str, budget: float = FIRST_BOOT_BUDGET) -> bool:
+    def check_first_boot(host: str, budget: float = FIRST_BOOT_BUDGET,
+                         web_ports: Sequence[int] = ()) -> bool:
         """Quick check whether a processor is in first-boot state.
 
         Runs in stages, cheapest first, and gives up once ``budget``
@@ -388,9 +404,14 @@ class CrestronFirstBoot:
         2. HTTPS — on first boot the web UI redirects to /createUser.html.
            A page that loads *without* that redirect is a definitive "already
            provisioned", so no SSH attempt is needed.
-        3. TCP probe of :22 followed by SSH as crestron/empty password,
-           looking for the ``Username:`` prompt.  Only reached when HTTPS was
-           inconclusive (unreachable, errored, or a non-2xx/3xx response).
+        3. The same web check on each of ``web_ports``.  Provisioning moves
+           the secure web port, so a device this tool has already set up no
+           longer answers on :443; without this stage every such device
+           would fall through to stage 4 on every scan.
+        4. TCP probe of :22 followed by SSH as crestron/empty password,
+           looking for the ``Username:`` prompt.  Only reached when the web
+           checks were inconclusive.  On a provisioned device this is a
+           failed login, so it is the last resort, never the first.
 
         Returns True only when first-boot state is positively detected;
         anything unknown or unreachable reads as False, as before.
@@ -402,15 +423,22 @@ class CrestronFirstBoot:
 
         probe = min(PORT_PROBE_TIMEOUT, max(budget / 4, 0.25))
 
-        # Stage 1+2: web UI
-        if _port_open(host, 443, min(probe, max(remaining(), 0.1))):
+        # Stages 1-3: web UI, factory port first
+        for port in dict.fromkeys((443, *web_ports)):
+            if not _port_open(host, port, min(probe, max(remaining(), 0.1))):
+                continue
             https_timeout = min(FIRST_BOOT_HTTPS_TIMEOUT, remaining())
-            if https_timeout > 0.5:
+            if https_timeout <= 0.5:
+                break
+            if port == 443:
                 verdict = _check_first_boot_https(host, timeout=https_timeout)
-                if verdict is not None:
-                    return verdict
+            else:
+                verdict = _check_first_boot_https(host, timeout=https_timeout,
+                                                  port=port)
+            if verdict is not None:
+                return verdict
 
-        # Stage 3: SSH fallback
+        # Stage 4: SSH fallback
         ssh_timeout = min(FIRST_BOOT_SSH_TIMEOUT, remaining())
         if ssh_timeout <= 1.0:
             return False
@@ -426,6 +454,7 @@ class CrestronFirstBoot:
         budget: float = FIRST_BOOT_BUDGET,
         max_workers: int = FIRST_BOOT_WORKERS,
         on_result: Callable[[str, bool], None] | None = None,
+        web_ports: Sequence[int] = (),
     ) -> dict[str, bool]:
         """Check first-boot state for many hosts concurrently.
 
@@ -435,7 +464,8 @@ class CrestronFirstBoot:
         thread as each result lands, for progress reporting.
 
         Hosts that do not finish before the overall deadline are reported as
-        False rather than holding up the batch.
+        False rather than holding up the batch.  ``web_ports`` are extra
+        HTTPS ports to try before the SSH fallback (see ``check_first_boot``).
         """
         unique = list(dict.fromkeys(h for h in hosts if h))
         results: dict[str, bool] = {h: False for h in unique}
@@ -450,8 +480,10 @@ class CrestronFirstBoot:
 
         pool = ThreadPoolExecutor(max_workers=workers)
         try:
+            extra = {"web_ports": tuple(web_ports)} if web_ports else {}
             futures: dict[Future[bool], str] = {
-                pool.submit(CrestronFirstBoot.check_first_boot, host, budget): host
+                pool.submit(CrestronFirstBoot.check_first_boot, host, budget,
+                            **extra): host
                 for host in unique
             }
             pending: set[Future[bool]] = set(futures)
@@ -526,7 +558,8 @@ def _check_first_boot_ssh(host: str, timeout: float = FIRST_BOOT_SSH_TIMEOUT) ->
 
 
 def _check_first_boot_https(host: str,
-                            timeout: float = FIRST_BOOT_HTTPS_TIMEOUT) -> bool | None:
+                            timeout: float = FIRST_BOOT_HTTPS_TIMEOUT,
+                            port: int = 443) -> bool | None:
     """Probe the web UI for the first-boot page.
 
     Returns True when the UI redirects to /createUser.html, False when a
@@ -536,7 +569,7 @@ def _check_first_boot_https(host: str,
     connect_timeout = min(timeout, max(PORT_PROBE_TIMEOUT * 2, 1.0))
     try:
         resp = httpx.get(
-            f"https://{host}/",
+            f"https://{host}/" if port == 443 else f"https://{host}:{port}/",
             verify=False,
             timeout=httpx.Timeout(timeout, connect=connect_timeout),
             follow_redirects=True,
@@ -572,6 +605,17 @@ def _read_until(channel: paramiko.Channel, markers: list[bytes],
                 return buf
         else:
             time.sleep(0.1)
+    return buf
+
+
+def _expect(channel: paramiko.Channel, markers: list[bytes],
+            timeout: int = 10) -> bytes:
+    """Like ``_read_until``, but raise if none of ``markers`` arrives."""
+    buf = _read_until(channel, markers, timeout=timeout)
+    lowered = buf.lower()
+    if not any(m.lower() in lowered for m in markers):
+        raise NotAtPromptError(
+            f"expected {markers[0].decode(errors='replace')!r} and did not get it")
     return buf
 
 
@@ -617,6 +661,14 @@ def _connect_client(
     When use_key_auth is True, detects custom SSH agent sockets (e.g.
     1Password, Secretive) from ~/.ssh/config IdentityAgent directive,
     then tries agent + key file auth before falling back to password.
+
+    An empty password is never offered: a device that rejects the keys would
+    count it as one more failed login.  Only an authentication failure falls
+    through from keys to the password — a host that cannot be reached is
+    reported once, not dialled a second time.
+
+    Raises paramiko.AuthenticationException when the device refused the
+    login, and any other paramiko/OS error when it could not be reached.
     """
     if use_key_auth:
         # Detect custom agent sockets (1Password, Secretive, etc.)
@@ -631,11 +683,23 @@ def _connect_client(
                 look_for_keys=True, allow_agent=True,
             )
             return
-        except (paramiko.AuthenticationException, Exception):
-            pass  # Fall through to password auth
+        except paramiko.AuthenticationException:
+            if not password:
+                raise
+        except paramiko.SSHException as exc:
+            # paramiko reports "no key to offer" as a plain SSHException.
+            if "no authentication methods" not in str(exc).lower():
+                raise
+            if not password:
+                raise paramiko.AuthenticationException(
+                    "no SSH key was available and no password was given"
+                ) from exc
         finally:
             if custom_sock:
                 os.environ["SSH_AUTH_SOCK"] = old_sock
+
+    if not password:
+        raise paramiko.AuthenticationException("no password was given")
 
     client.connect(
         host, username=username, password=password,
@@ -683,19 +747,35 @@ def sftp_upload(host: str, username: str, password: str,
         client.close()
 
 
-def check_ssh_ready(host: str, username: str, password: str,
-                    timeout: int = 5,
-                    use_key_auth: bool = False) -> bool:
-    """Quick check if SSH is accepting connections and login works."""
+def probe_login(host: str, username: str, password: str,
+                timeout: int = 5,
+                use_key_auth: bool = False) -> str:
+    """Try one login and say what happened.
+
+    Returns LOGIN_OK, LOGIN_REFUSED (the device answered and rejected the
+    credentials) or LOGIN_UNREACHABLE (no SSH answer at all).  A caller that
+    polls must stop at LOGIN_REFUSED.
+    """
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     try:
         _connect_client(client, host, username, password,
                         timeout=timeout, use_key_auth=use_key_auth)
-        client.close()
-        return True
+        return LOGIN_OK
+    except paramiko.AuthenticationException:
+        return LOGIN_REFUSED
     except Exception:
-        return False
+        return LOGIN_UNREACHABLE
+    finally:
+        client.close()
+
+
+def check_ssh_ready(host: str, username: str, password: str,
+                    timeout: int = 5,
+                    use_key_auth: bool = False) -> bool:
+    """Quick check if SSH is accepting connections and login works."""
+    return probe_login(host, username, password, timeout=timeout,
+                       use_key_auth=use_key_auth) == LOGIN_OK
 
 
 def sftp_download(host: str, username: str, password: str,

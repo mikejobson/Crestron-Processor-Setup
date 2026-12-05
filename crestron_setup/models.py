@@ -33,6 +33,9 @@ class Device:
     firmware_version: str = ""
     mac: str = ""
     is_first_boot: bool = False
+    # True once is_first_boot holds the answer of a real check, rather than
+    # its default.  Provisioning uses it to avoid probing a device twice.
+    first_boot_checked: bool = False
     network: NetworkConfig | None = None
 
     @property

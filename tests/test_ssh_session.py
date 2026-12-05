@@ -307,7 +307,7 @@ def test_bulk_push_fails_on_a_timeout(monkeypatch):
 @pytest.fixture
 def provision(monkeypatch):
     """Run provision_device headlessly with every network boundary stubbed."""
-    monkeypatch.setattr(provisioning, "_try_login", lambda *a, **k: True)
+    monkeypatch.setattr(provisioning, "_login_state", lambda *a, **k: "ok")
     monkeypatch.setattr(provisioning, "_resolve_pubkey", lambda _p: None)
     monkeypatch.setattr(provisioning.time, "sleep", lambda _s: None)
 
