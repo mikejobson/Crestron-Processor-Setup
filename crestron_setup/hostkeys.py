@@ -20,7 +20,7 @@ from pathlib import Path
 
 import paramiko
 
-from .config import _config_dir
+from .config import _config_dir, hand_back, make_private_dir
 from .models import HOST_KEYS_FIRST_BOOT, HOST_KEYS_OFF, HOST_KEYS_STRICT
 
 # How much a connection trusts the key it is shown.
@@ -91,11 +91,12 @@ def _unreadable(exc: OSError) -> str:
 def _save(keys: paramiko.HostKeys) -> None:
     """Write the file whole, readable only by its owner."""
     path = known_hosts_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_private_dir(path.parent)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".known_hosts-")
     os.close(fd)  # mkstemp creates it 0600; HostKeys.save reopens by name
     try:
         keys.save(tmp)
+        hand_back(Path(tmp))
         os.replace(tmp, path)
     except BaseException:
         try:

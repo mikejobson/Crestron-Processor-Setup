@@ -470,6 +470,50 @@ def test_a_failed_save_leaves_the_old_file_and_no_scraps(isolated_config, monkey
     assert [p.name for p in path.parent.iterdir()] == ["config.yaml"]
 
 
+@posix_only
+def test_files_written_under_sudo_are_handed_back_to_the_homes_owner(
+        tmp_path, monkeypatch, keys):
+    """sudo on macOS keeps HOME: root must not leave root-only files there."""
+    home = tmp_path / "home"
+    home.mkdir()
+    owner = home.stat()
+    chowned: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(config_module.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(config_module.os, "geteuid", lambda: owner.st_uid + 1)
+    monkeypatch.setattr(config_module.os, "chown",
+                        lambda p, uid, gid: chowned.append((str(p), uid, gid)))
+    monkeypatch.setattr(config_module, "_config_path",
+                        lambda: home / ".config" / "crestron-setup" / "config.yaml")
+    monkeypatch.setattr(hostkeys, "known_hosts_path",
+                        lambda: home / ".config" / "crestron-setup" / "known_hosts")
+
+    save_config(Config())
+    hostkeys.remember("10.0.0.5", keys[0])
+
+    assert all((uid, gid) == (owner.st_uid, owner.st_gid) for _, uid, gid in chowned)
+    names = [p.rsplit("/", 1)[-1] for p, _, _ in chowned]
+    assert "crestron-setup" in names and ".config" in names   # the folders it made
+    assert sum(n.startswith(".config-") for n in names) == 1   # the config file
+    assert sum(n.startswith(".known_hosts-") for n in names) == 1
+
+    # Outside the home directory nothing is touched.
+    chowned.clear()
+    config_module.hand_back(tmp_path / "elsewhere.json")
+    assert chowned == []
+
+
+@posix_only
+def test_nothing_is_handed_back_when_the_home_is_your_own(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(config_module.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(config_module.os, "chown",
+                        lambda *a: pytest.fail("changed an owner without need"))
+    monkeypatch.setattr(config_module, "_config_path",
+                        lambda: home / ".config" / "crestron-setup" / "config.yaml")
+    save_config(Config())
+
+
 # ── the public key ────────────────────────────────────────────────────── #
 
 PUBLIC = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEBBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB tech@bench"
