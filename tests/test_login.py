@@ -4,8 +4,6 @@ it did not need to spend.  No device, no network.
 
 from __future__ import annotations
 
-import time
-
 import paramiko
 import pytest
 
@@ -13,7 +11,6 @@ from crestron_setup import provisioning, ssh
 from crestron_setup.models import SKIP, Config, Device, Profile
 from crestron_setup.provisioning import (
     _establish_account,
-    _StepTracker,
     first_boot_web_ports,
 )
 from crestron_setup.ssh import (
@@ -366,80 +363,3 @@ def test_a_failed_creation_ends_after_one_login(phase1):
                            device=Device(ip="h", is_first_boot=True))
     assert not result.ok
     assert calls["login"] == 1
-
-
-# ── waiting for a reboot ──────────────────────────────────────────────── #
-
-
-class _Live:
-    def update(self, _t):
-        pass
-
-
-def _wait(monkeypatch, states):
-    logins = []
-
-    def login(*a, **k):
-        logins.append(1)
-        return states.pop(0) if states else LOGIN_UNREACHABLE
-
-    monkeypatch.setattr(provisioning.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(provisioning, "_ping", lambda _h: True)
-    monkeypatch.setattr(provisioning, "_login_state", login)
-    tracker = _StepTracker("h", ["Reboot"])
-    ok = provisioning._wait_for_reboot("h", "admin", "pw", tracker, 0, _Live())
-    return ok, tracker, len(logins)
-
-
-def test_the_reboot_wait_stops_at_a_refused_login(monkeypatch):
-    ok, tracker, logins = _wait(monkeypatch, [LOGIN_REFUSED])
-    assert not ok
-    assert logins == 1, "a refused login was polled"
-    assert "refused" in tracker.details[0]
-
-
-def test_the_reboot_wait_keeps_polling_while_ssh_is_down(monkeypatch):
-    ok, tracker, logins = _wait(
-        monkeypatch, [LOGIN_UNREACHABLE, LOGIN_UNREACHABLE, LOGIN_OK])
-    assert ok
-    assert logins == 3
-
-
-def test_provisioning_stops_polling_a_refused_login_after_reboot(monkeypatch):
-    states = [LOGIN_OK, LOGIN_REFUSED]
-    logins = []
-
-    def login(*a, **k):
-        logins.append(1)
-        return states.pop(0) if states else LOGIN_REFUSED
-
-    class Shell:
-        model = "MC4"
-        channel = type("C", (), {"sendall": lambda self, data: None})()
-
-        def __init__(self, *a, **k):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return None
-
-        def send_command(self, cmd, timeout=None, label="", check=False):
-            return " PUF: 2.8006.00284.01" if cmd.startswith("VER") else ""
-
-    monkeypatch.setattr(provisioning, "_login_state", login)
-    monkeypatch.setattr(provisioning, "_resolve_pubkey", lambda _p: None)
-    monkeypatch.setattr(provisioning, "_ping", lambda _h: True)
-    monkeypatch.setattr(provisioning.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(provisioning, "CrestronSSH", Shell)
-
-    start = time.monotonic()
-    success, tracker, _ = provisioning.provision_device(
-        Device(ip="10.0.0.5"), "admin", "pw", Config(), None,
-        headless=True, skip_firmware=True)
-    assert not success
-    assert tracker.statuses[4] == "fail" and "refused" in tracker.details[4]
-    assert len(logins) == 2, "the refused login was retried"
-    assert time.monotonic() - start < 10

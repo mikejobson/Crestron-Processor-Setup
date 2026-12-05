@@ -14,13 +14,13 @@ Cross-platform interactive console for Crestron processor provisioning. Discover
 - **Certificate Management** — Generate CSRs, install CA-signed certs, configure TLS settings, and bulk-deploy wildcard certs
 - **IP Table Management** — View, add, remove, and clear master/peer CIP entries on a device with an interactive submenu
 - **Network Configuration** — Set static IP or DHCP per device during provisioning
-- **Restore & Erase** — Factory-reset devices with `initialize` + `restore` commands
+- **Restore & Erase** — Factory-reset devices with `initialize` + `restore` commands. Success is only reported once the device is back and asking for a new account
 - **6-Phase Provisioning**:
   1. **Account Creation** — Detects first-boot state; creates admin account or verifies existing credentials
   2. **Public Key Upload** — SFTP `.pub` key to `/user/`
   3. **Configuration** — Timezone, NTP, web ports, login lockout policy, FIPS mode
   4. **Network Configuration** — DHCP or static IP with subnet, gateway, and DNS. Static settings are checked before anything is sent (valid addresses, gateway inside the subnet, address not already answering on the network), and the step only passes once the device answers on its new address
-  5. **Reboot** — Sends `REBOOT` and polls until back online
+  5. **Reboot** — Sends `REBOOT`, then waits for the device to go offline and come back. A device that never goes offline, or that could not be sent the command, fails the step
   6. **Firmware Upload** — Off unless you answer Yes to "Also install newer firmware?" (default from `install_firmware`). Uploads `.puf` to `/firmware/` only when the installed version could be read and the package is strictly newer
 
 ## Installation
