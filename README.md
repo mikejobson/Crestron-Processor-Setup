@@ -300,6 +300,15 @@ certificates:
   root_ca_file: "/path/to/root-ca.pem"
 ```
 
+### Account Management
+
+**Account Management** lists, creates and deletes users, changes access levels, resets passwords and registers public keys over one SSH session. It will not help you lock a device:
+
+- The account you are logged in with cannot be deleted or lowered, and neither can the last administrator on the device.
+- An access level is changed by adding the user to the new group first and removing them from the old one only once that worked, so a failure leaves the access they had.
+- A user name or password containing a space is refused: it would be cut short inside the console command and the account would get a password nobody typed.
+- A delete or level change is checked against the device's user list afterwards rather than taken on trust.
+
 ### IP Table Management
 
 View and manage CIP IP table entries on a device. Available from the main menu ("IP Table Management") or the Discover flow ("IP Table" action on a single device).

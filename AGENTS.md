@@ -16,6 +16,7 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
   - `firmware.py` — Firmware download, version comparison, local file discovery
   - `certificates.py` — Certificate install (`install_certificate()`), shared by the single and bulk flows
   - `batch.py` — Batch device-list loading and validation
+  - `accounts.py` — User-list parsing and the rules for changing accounts
   - `hostkeys.py` — The tool's own SSH `known_hosts` (trust on first use)
   - `config.py` — YAML config loading/saving with platform-aware paths
   - `models.py` — Data classes (`Device`, `Config`, `FirmwareSource`)
@@ -64,6 +65,7 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 
 - A command that is accepted by `send_command()` may still have been **rejected by the device** (`ERROR: Bad or Incomplete Command`). Provisioning and the bulk push collect these and fail the device; new code that sends a setting must do the same.
 - After a `PromptTimeout` the session is out of step with the device — abandon it, do not send the next command.
+- Account changes are decided in `accounts.py` (`delete_problem()`, `level_change_problem()`): never delete or lower the logged-in account or the last administrator. An access level is changed by **adding** the new group and only then removing the old ones. Account replies are judged with `accounts.reply_problem()`, and names and passwords that would split the console command are refused (`name_problem()`, `password_problem()`).
 - Never construct `paramiko.SSHClient()` directly or use `AutoAddPolicy` — use `ssh.new_client()`. `LOGIN_KEY_CHANGED` is final like `LOGIN_REFUSED`: never poll it, and never treat it as "unreachable". Only `new_client(first_boot=True)` (account creation) may replace a recorded key, and only in `first-boot` mode; the restore flow forgets a key because the operator ordered the wipe.
 - Tests never touch the real host-key store: `tests/conftest.py` points `hostkeys.known_hosts_path` at a temp folder for every test. A fake SSH client needs `get_host_keys()`.
 - `save_config()` and the host-key store write through a temp file and `os.replace`, mode 0600. Do not write either with a plain `open(path, "w")`.
