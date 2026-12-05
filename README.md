@@ -179,8 +179,8 @@ Import a list of devices from a CSV or YAML file for bulk provisioning. Supports
 
 ```csv
 hostname,username,password,profile
-192.168.1.10,admin,admin,default
-192.168.1.20,,,touch-panel
+192.168.1.10,admin,ChangeMe-1,
+192.168.1.20,,,touch-panels
 192.168.1.30,,,
 ```
 
@@ -190,17 +190,20 @@ hostname,username,password,profile
 devices:
   - hostname: 192.168.1.10
     username: admin
-    password: admin
-    profile: default
+    password: "ChangeMe-1"
   - hostname: 192.168.1.20
-    profile: touch-panel
+    profile: touch-panels
   - hostname: 192.168.1.30
 ```
 
-- `hostname` (or `ip` / `host`) is required
-- `username`, `password`, `profile` are optional — devices without them use shared credentials/profile prompted at runtime
-- Supports both provision and dry-run modes
-- Runs all devices in parallel with live progress display
+- `hostname` (or `ip` / `host`) is required, once per device
+- `username` and `password` are optional but come **together** — a device with neither uses the shared credentials prompted at runtime; a device with only one of them is refused, so a row is never completed from someone else's credentials
+- `profile` is optional and must be a profile defined in your config (`default` or blank means the shared selection)
+- In YAML, put passwords in quotes: an unquoted `0123456`, `yes` or `1.50` is a number or a boolean, not the text you typed
+- The whole file is checked first. Every problem is listed with its row number and **no device is contacted** until the file is clean
+- A batch file holds passwords in plain text — keep it out of version control and delete it when the job is done
+- Dry run is the first choice in the menu; provisioning asks for confirmation before it starts
+- Devices run in parallel, at most 8 at a time, with live progress display
 
 ### Bulk Common Settings
 
