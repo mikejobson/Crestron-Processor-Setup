@@ -40,6 +40,8 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 
 **Bulk common settings**: `provisioning.apply_common_settings()` pushes a `CommonSettings` bundle (DNS, NTP, timezone, ports, lockout, FIPS) to one device over a single SSH session; `cli._flow_bulk_apply_settings()` fans it out. `CommonSettings` deliberately has **no** IP/mask/gateway/hostname fields — per-device identity stays on `NetworkConfig` and the provisioning flow. `build_common_setting_commands()` and `parse_dns_servers()` are pure and unit-tested; only fields that are not `None` produce commands.
 
+**Batch files**: `batch.py` (`load_batch()`) reads and validates a CSV/YAML device list before anything is contacted. It refuses, with row numbers, anything it would otherwise have to guess at: a username without a password (or the reverse), a YAML value that is not text, an unknown column or profile, a duplicate host. `cli._flow_batch_provision()` never fills half a row from the shared credentials.
+
 **Firmware**: `firmware.py` downloads from per-model URLs configured in YAML, caches in `~/.cache/crestron-setup/firmware/`, falls back to a local firmware directory.
 
 **Config**: `config.py` loads from `~/.config/crestron-setup/config.yaml` (macOS/Linux) or `%APPDATA%\crestron-setup\config.yaml` (Windows). A local `config.yaml` takes priority.
@@ -66,6 +68,8 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 - `parse_dns_servers()` tolerates several `IPCONFIG /ALL` layouts because the wording varies by model/firmware; it returns `[]` on an unrecognised layout rather than guessing. The bulk flow's dry run prints what it detected, so a new model can be confirmed before applying.
 - An empty DNS entry in the bulk flow means "leave DNS alone", never "remove every server".
 - First-boot detection is staged and bounded (see `CrestronFirstBoot.check_first_boot`): TCP probe :443 → HTTPS check for `/createUser.html` redirect → TCP probe :22 → SSH as `crestron` with empty password. `_check_first_boot_https` is **tri-state**: True = first boot, False = definitively provisioned (skip SSH), None = inconclusive (try SSH). If the `Username:` prompt appears over SSH, it's first boot; if a `MODEL>` prompt appears, it's already configured.
+- Parallel runs are capped by `cli._parallel_workers()` (`MAX_PARALLEL_DEVICES`); do not size a thread pool by the number of devices. A worker that raises must mark its own tracker failed (`cli._fail_tracker`) — never let one device's exception discard the others' results.
+- Anything that provisions (accounts, security settings, reboot) asks for confirmation first (`cli._confirm_provision`), defaulting to No. Dry run needs none.
 - Never check first-boot state in a serial loop over discovered devices — use `CrestronFirstBoot.check_first_boot_batch` (or `cli._check_first_boot_states`), which fans out across a thread pool with a per-device time budget.
 
 ## Testing

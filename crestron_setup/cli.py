@@ -65,6 +65,11 @@ from . import __version__
 
 console = Console()
 
+# Devices worked on at once in a parallel run.  A batch file can list hundreds
+# of rows; one thread, one SSH session and one firmware upload per row at the
+# same moment helps nobody.  Devices beyond this wait their turn.
+MAX_PARALLEL_DEVICES = 8
+
 # Populated by background update check at startup
 _update_info: tuple[str, str] | None = None
 _install_method: InstallMethod = InstallMethod.DEV
@@ -693,6 +698,9 @@ def _flow_discover(config: Config) -> Config:
 
             profile_name = None  # Clear — we use device_profiles instead
 
+    if action == "provision" and not _confirm_provision(len(selected_devices)):
+        return config
+
     # ── Single device: run normally with full display ──────────────────
     if len(selected_devices) == 1:
         dev = selected_devices[0]
@@ -740,6 +748,22 @@ def _flow_discover(config: Config) -> Config:
 # --------------------------------------------------------------------------- #
 
 
+def _parallel_workers(device_count: int) -> int:
+    """How many devices to work on at once."""
+    return max(1, min(device_count, MAX_PARALLEL_DEVICES))
+
+
+def _fail_tracker(dr: DeviceResult, exc: Exception) -> None:
+    """Record an unexpected error against a device's current step."""
+    dr.success = False
+    statuses = dr.tracker.statuses
+    index = next(
+        (i for i, s in enumerate(statuses) if s == "active"),
+        next((i for i, s in enumerate(statuses) if s == "pending"), len(statuses) - 1),
+    )
+    dr.tracker.fail(index, f"{type(exc).__name__}: {exc}")
+
+
 def _run_parallel(
     action: str,
     devices: list[Device],
@@ -783,6 +807,12 @@ def _run_parallel(
 
     def _worker(idx: int, dev: Device, dr: DeviceResult) -> None:
         """Thread worker — runs action headlessly using dr.tracker for live updates."""
+        try:
+            _work(idx, dev, dr)
+        except Exception as exc:  # one device must not take the run down
+            _fail_tracker(dr, exc)
+
+    def _work(idx: int, dev: Device, dr: DeviceResult) -> None:
         host = dev.ip or dev.hostname
         # Use per-device profile if available, else shared profile
         effective_profile = (
@@ -824,7 +854,7 @@ def _run_parallel(
 
     _clear()
     with Live(display, console=console, refresh_per_second=8) as live:
-        with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+        with ThreadPoolExecutor(max_workers=_parallel_workers(len(devices))) as pool:
             futures = [
                 pool.submit(_worker, i, dev, dr)
                 for i, (dev, dr) in enumerate(zip(devices, device_results))
@@ -957,8 +987,8 @@ def _flow_manual_setup(config: Config) -> None:
     mode = questionary.select(
         "Run mode:",
         choices=[
-            questionary.Choice("Provision (apply changes)", value="provision"),
             questionary.Choice("Provision (Dry Run)", value="dry_run"),
+            questionary.Choice("Provision (apply changes)", value="provision"),
         ],
     ).ask()
     if not mode:
@@ -968,6 +998,9 @@ def _flow_manual_setup(config: Config) -> None:
     profile_name: str | None = None
     if config.profiles:
         profile_name = _prompt_profile_selection(config)
+
+    if mode == "provision" and not _confirm_provision(1):
+        return
 
     provision_device(
         device, username, password, config, console,
@@ -984,10 +1017,9 @@ def _flow_manual_setup(config: Config) -> None:
 
 def _flow_batch_provision(config: Config) -> Config:
     """Provision multiple devices from a CSV or YAML batch file."""
-    import csv
     from pathlib import Path
 
-    import yaml
+    from .batch import BatchFileError, load_batch
 
     _header("Batch Provision")
 
@@ -1001,100 +1033,35 @@ def _flow_batch_provision(config: Config) -> Config:
 
     path = Path(file_path).expanduser().resolve()
     if not path.is_file():
-        console.print(f"[red][FAIL][/red] File not found: {path}")
+        console.print(f"[red][FAIL][/red] File not found: {escape(str(path))}")
         _pause()
         return config
 
-    # Parse the batch file
-    entries: list[dict[str, str]] = []
-    ext = path.suffix.lower()
-
+    # Load and validate. Any problem stops the run before a device is touched:
+    # a batch file can set the admin password on a factory-fresh processor,
+    # so nothing in it is guessed at.
     try:
-        if ext in (".yaml", ".yml"):
-            with open(path, encoding="utf-8") as f:
-                data = yaml.safe_load(f)
-            if not isinstance(data, dict) or "devices" not in data:
-                console.print("[red][FAIL][/red] YAML must have a top-level 'devices' list.")
-                _pause()
-                return config
-            raw_list = data["devices"]
-            if not isinstance(raw_list, list):
-                console.print("[red][FAIL][/red] 'devices' must be a list.")
-                _pause()
-                return config
-            for item in raw_list:
-                if isinstance(item, str):
-                    entries.append({"hostname": item})
-                elif isinstance(item, dict):
-                    entries.append({k: str(v) for k, v in item.items()})
-        elif ext == ".csv":
-            with open(path, newline="", encoding="utf-8") as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    entries.append({k.strip().lower(): (v or "").strip() for k, v in row.items()})
+        entries = load_batch(path, known_profiles=config.profiles)
+    except BatchFileError as exc:
+        console.print(f"[red][FAIL][/red] {escape(path.name)} cannot be used:")
+        for problem in exc.problems:
+            console.print(f"  • {escape(problem)}")
+        console.print("\n[dim]No device was contacted.[/dim]")
+        _pause()
+        return config
+    except (OSError, UnicodeDecodeError) as exc:
+        console.print(f"[red][FAIL][/red] Error reading batch file: {escape(str(exc))}")
+        _pause()
+        return config
+
+    # Shared credentials, for the rows that carry none of their own
+    need_shared = any(not entry.has_credentials for entry in entries)
+    shared_user, shared_pass = "", ""
+    if need_shared:
+        if any(entry.has_credentials for entry in entries):
+            console.print("[dim]Rows without credentials use the shared ones.[/dim]")
         else:
-            console.print(f"[red][FAIL][/red] Unsupported file type: {ext}")
-            console.print("[dim]Supported: .csv, .yaml, .yml[/dim]")
-            _pause()
-            return config
-    except Exception as e:
-        console.print(f"[red][FAIL][/red] Error reading batch file: {e}")
-        _pause()
-        return config
-
-    if not entries:
-        console.print("[yellow][WARN][/yellow] No devices found in batch file.")
-        _pause()
-        return config
-
-    # Validate entries — hostname is required
-    valid_entries: list[dict[str, str]] = []
-    for i, entry in enumerate(entries, 1):
-        host = entry.get("hostname") or entry.get("ip") or entry.get("host") or ""
-        if not host:
-            console.print(f"[yellow][WARN][/yellow] Row {i}: Missing hostname/ip — skipped.")
-            continue
-        entry["_host"] = host
-        valid_entries.append(entry)
-
-    if not valid_entries:
-        console.print("[red][FAIL][/red] No valid devices in batch file.")
-        _pause()
-        return config
-
-    # Show what we found
-    table = Table(title="Batch Devices", border_style="cyan", show_lines=False)
-    table.add_column("#", style="dim", width=3)
-    table.add_column("Hostname / IP", style="cyan", min_width=20)
-    table.add_column("Username", min_width=12)
-    table.add_column("Profile", min_width=12)
-
-    has_per_device_creds = any(entry.get("username") for entry in valid_entries)
-
-    for i, entry in enumerate(valid_entries, 1):
-        table.add_row(
-            str(i),
-            entry["_host"],
-            entry.get("username", "") or "[dim]—[/dim]",
-            entry.get("profile", "") or "[dim]—[/dim]",
-        )
-    console.print(table)
-    console.print(f"\n[cyan]{len(valid_entries)}[/cyan] device(s) loaded from {path.name}\n")
-
-    # Prompt for shared credentials (used where per-device creds not specified)
-    if has_per_device_creds:
-        console.print("[dim]Some devices have credentials in the batch file.[/dim]")
-        need_shared = any(not entry.get("username") for entry in valid_entries)
-        if need_shared:
-            console.print("[dim]Devices without credentials will use shared credentials.[/dim]")
-            creds = _prompt_credentials(config)
-            if not creds:
-                return config
-            shared_user, shared_pass = creds
-        else:
-            shared_user, shared_pass = "", ""
-    else:
-        console.print("[dim]Enter credentials to use for all devices.[/dim]")
+            console.print("[dim]Enter credentials to use for all devices.[/dim]")
         creds = _prompt_credentials(config)
         if not creds:
             return config
@@ -1104,40 +1071,50 @@ def _flow_batch_provision(config: Config) -> Config:
     mode = questionary.select(
         "Run mode:",
         choices=[
-            questionary.Choice("Provision (apply changes)", value="provision"),
             questionary.Choice("Provision (Dry Run)", value="dry_run"),
+            questionary.Choice("Provision (apply changes)", value="provision"),
         ],
     ).ask()
     if not mode:
         return config
 
-    # Profile selection — use per-device profile if specified, else prompt for shared
+    # Profile for the rows that name none
     shared_profile: str | None = None
-    has_per_device_profile = any(entry.get("profile") for entry in valid_entries)
-    need_shared_profile = any(not entry.get("profile") for entry in valid_entries)
-
-    if config.profiles and need_shared_profile:
-        if has_per_device_profile:
-            console.print("[dim]Devices without a profile will use the shared selection.[/dim]")
+    if config.profiles and any(entry.profile is None for entry in entries):
+        if any(entry.profile for entry in entries):
+            console.print("[dim]Rows without a profile use the shared selection.[/dim]")
         shared_profile = _prompt_profile_selection(config)
 
-    # Build Device objects and run
-    devices: list[Device] = []
-    device_creds: list[tuple[str, str]] = []
-    device_profiles: list[str | None] = []
+    devices = [Device(ip=entry.host) for entry in entries]
+    device_creds = [
+        (entry.username, entry.password) if entry.has_credentials
+        else (shared_user, shared_pass)
+        for entry in entries
+    ]
+    device_profiles = [entry.profile or shared_profile for entry in entries]
 
-    for entry in valid_entries:
-        dev = Device(ip=entry["_host"])
-        devices.append(dev)
-
-        user = entry.get("username") or shared_user
-        pw = entry.get("password") or shared_pass
-        device_creds.append((user, pw))
-
-        prof = entry.get("profile") or shared_profile
-        device_profiles.append(prof if prof else None)
+    # Show exactly what will run — never the passwords.
+    table = Table(title=f"Batch Devices — {escape(path.name)}",
+                  border_style="cyan", show_lines=False)
+    table.add_column("Row", style="dim", width=4)
+    table.add_column("Hostname / IP", style="cyan", min_width=20)
+    table.add_column("Username", min_width=12)
+    table.add_column("Credentials", min_width=10)
+    table.add_column("Profile", min_width=12)
+    for entry, (user, _pw), prof in zip(entries, device_creds, device_profiles):
+        table.add_row(
+            str(entry.row),
+            escape(entry.host),
+            escape(user),
+            "from file" if entry.has_credentials else "[dim]shared[/dim]",
+            escape(prof) if prof else "[dim]default[/dim]",
+        )
+    console.print(table)
+    console.print()
 
     action = "dry_run" if mode == "dry_run" else "provision"
+    if action == "provision" and not _confirm_provision(len(devices)):
+        return config
 
     # Run in parallel using existing infrastructure
     device_results = _run_parallel_batch(
@@ -1176,22 +1153,23 @@ def _run_parallel_batch(
         username, password = device_creds[idx]
         profile = device_profiles[idx]
 
-        result = provision_device(
-            dev, username, password, config, console,
-            headless=True, tracker=dr.tracker,
-            dry_run=(action == "dry_run"),
-            profile_name=profile,
-        )
-        dr.success, _, dr.results = result  # type: ignore[misc]
+        try:
+            result = provision_device(
+                dev, username, password, config, console,
+                headless=True, tracker=dr.tracker,
+                dry_run=(action == "dry_run"),
+                profile_name=profile,
+            )
+            dr.success, _, dr.results = result  # type: ignore[misc]
+        except Exception as exc:  # one device must not take the run down
+            _fail_tracker(dr, exc)
 
     _clear()
     with Live(display, console=console, refresh_per_second=8):
-        with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+        with ThreadPoolExecutor(max_workers=_parallel_workers(len(devices))) as pool:
             futures = [pool.submit(_worker, i) for i in range(len(devices))]
             while not all(f.done() for f in futures):
                 time.sleep(0.25)
-            for f in futures:
-                f.result()
 
     return device_results
 
@@ -2785,7 +2763,7 @@ def _flow_bulk_deploy_cert(
             return host, False, str(e)[:60]
 
     with console.status("Deploying certificates…", spinner="dots"):
-        with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+        with ThreadPoolExecutor(max_workers=_parallel_workers(len(devices))) as pool:
             futures = [pool.submit(_deploy_one, dev) for dev in devices]
             results = [f.result() for f in futures]
 
@@ -4106,6 +4084,24 @@ def _delete_profile(config: Config) -> Config:
 # --------------------------------------------------------------------------- #
 #  Helpers
 # --------------------------------------------------------------------------- #
+
+
+def _confirm_provision(count: int) -> bool:
+    """Ask before a run that changes devices.  Defaults to No."""
+    target = "this device" if count == 1 else f"all {count} devices"
+    console.print(
+        f"[yellow][WARN][/yellow] Provisioning changes settings on {target} "
+        "and [bold]reboots[/bold] "
+        + ("it" if count == 1 else "them")
+        + ". A room in use will go down while its processor restarts."
+    )
+    confirmed = questionary.confirm(
+        f"Provision {count} device(s) now?", default=False,
+    ).ask()
+    if not confirmed:
+        console.print("[dim]Cancelled — no device was changed.[/dim]")
+        _pause()
+    return bool(confirmed)
 
 
 def _prompt_credentials(

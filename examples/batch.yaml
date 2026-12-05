@@ -1,24 +1,30 @@
 # Batch provisioning device list
-# Each device needs at minimum a hostname or ip.
+#
+# Each device needs exactly one of hostname / ip / host.
 # Optional fields: username, password, profile
 #
-# Devices without credentials will use the shared credentials
-# prompted at runtime. Devices without a profile will use the
-# shared profile selection.
+# Rules the loader enforces (a file that breaks one is refused before any
+# device is contacted):
+#   - username and password come together or not at all. A device with
+#     neither uses the shared credentials prompted at runtime.
+#   - Put passwords in quotes. An unquoted 0123456, yes or 1.50 is not text
+#     in YAML and would reach the device as a different password.
+#   - A profile must be one defined in your config ("default" or blank means
+#     the shared profile selection). touch-panels below is the commented
+#     example in config.example.yaml.
+#   - A device may appear only once.
 
 devices:
   - hostname: 192.168.1.10
     username: admin
-    password: admin
-    profile: default
+    password: "ChangeMe-1"
 
   - hostname: 192.168.1.11
     username: admin
-    password: admin
-    profile: default
+    password: "ChangeMe-1"
 
   - hostname: 192.168.1.20
-    profile: touch-panel
+    profile: touch-panels
 
   # Simple entry — just a hostname
   - hostname: 192.168.1.30
