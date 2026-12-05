@@ -249,8 +249,8 @@ Manage SSL/TLS certificates on Crestron devices from the main menu:
 
 - **View Status** — Shows current SSL mode (SELF/CA), installed webserver, intermediate, and root certificates
 - **Generate CSR** — Creates a Certificate Signing Request on the device with SANs, downloads the `.csr` file via SFTP
-- **Install Certificate** — Uploads `.pem`/`.cer`/`.pfx` files, installs into the correct stores (WEBSERVER, INTERMEDIATE, ROOT), activates CA-signed SSL
-- **Deploy Certificate** — Available from the Discover flow to deploy the same cert (e.g. wildcard) to multiple devices in parallel
+- **Install Certificate** — Uploads `.pem`/`.cer`/`.pfx` files, installs into the correct stores (WEBSERVER, INTERMEDIATE, ROOT), then activates CA-signed SSL. The switch to the new certificate is only sent if every step before it succeeded; on any failure the device's SSL mode is left as it was. Uploaded files are removed from `/user` afterwards (a `.pfx` holds the private key)
+- **Deploy Certificate** — Available from the Discover flow to deploy the same cert (e.g. wildcard) to multiple devices in parallel, with the same checks per device. First-boot devices are skipped
 - **SSL/TLS Settings** — Configure minimum TLS version, SSL verification, and self-signed cert auto-reboot
 
 Save CSR defaults in your config to avoid re-entering them for every device:

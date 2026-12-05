@@ -28,6 +28,13 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from .certificates import (
+    CertificatePlan,
+    CertificateResult,
+    install_certificate,
+    optional_path,
+    plan_problems,
+)
 from .config import load_config, save_config
 from .discovery import discover_devices, print_device_table
 from .firmware import cache_info, clear_cache, download_firmware, find_local_firmware
@@ -55,7 +62,7 @@ from .provisioning import (
     restore_device,
     upload_program,
 )
-from .ssh import CrestronFirstBoot
+from .ssh import CrestronFirstBoot, redact_command
 
 if TYPE_CHECKING:
     # Imported for annotations only — the runtime imports happen inside the
@@ -2219,12 +2226,61 @@ def _flow_generate_csr(config: Config) -> None:
     _pause()
 
 
+def _prompt_certificate_plan(config: Config) -> CertificatePlan | None:
+    """Ask which certificate files to install; None if cancelled or unusable."""
+    cert_path = questionary.path(
+        "Certificate file (.pem, .cer, .crt, .pfx, .p12):",
+        default=config.certificates.cert_file,
+    ).ask()
+    if not cert_path:
+        return None
+    plan = CertificatePlan(cert_file=_Path(cert_path).expanduser())
+
+    if plan.needs_password:
+        key_password = questionary.password(
+            "Private key password (for PFX/P12):"
+        ).ask()
+        if key_password is None:
+            return None
+        plan.key_password = key_password
+
+    inter_path = questionary.path(
+        "Intermediate CA cert (blank to skip):",
+        default=config.certificates.intermediate_file,
+    ).ask()
+    if inter_path is None:
+        return None
+    plan.intermediate = optional_path(inter_path)
+
+    root_path = questionary.path(
+        "Root CA cert (blank to skip):",
+        default=config.certificates.root_ca_file,
+    ).ask()
+    if root_path is None:
+        return None
+    plan.root = optional_path(root_path)
+
+    problems = plan_problems(plan)
+    if problems:
+        for problem in problems:
+            console.print(f"[red][FAIL][/red] {escape(problem)}")
+        console.print("[dim]No device was contacted.[/dim]")
+        return None
+
+    console.print()
+    console.print("[bold]Installation plan:[/bold]")
+    for command, label in plan.steps():
+        console.print(f"  {escape(label):<36} [dim]{escape(redact_command(command))}[/dim]")
+    console.print(
+        "\n[yellow][WARN][/yellow] The last step switches the web server to the "
+        "new certificate. It is only sent if every step before it succeeded."
+    )
+    console.print()
+    return plan
+
+
 def _flow_install_cert(config: Config) -> None:
     """Upload and install certificates on a device."""
-    from pathlib import Path
-
-    from .ssh import CrestronSSH, sftp_upload
-
     _header("Install Certificate")
     host = questionary.text("Processor hostname or IP:").ask()
     if not host:
@@ -2235,121 +2291,40 @@ def _flow_install_cert(config: Config) -> None:
         return
     username, password = creds
 
-    # Certificate file
-    cert_default = config.certificates.cert_file
-    cert_path = questionary.path(
-        "Certificate file (.pem, .cer, .crt, .pfx, .p12):",
-        default=cert_default,
-    ).ask()
-    if not cert_path:
-        return
-
-    cert_file = Path(cert_path).expanduser()
-    if not cert_file.is_file():
-        console.print(f"[red][FAIL][/red] File not found: {cert_file}")
+    with console.status("Checking first-boot state…", spinner="dots"):
+        first_boot = CrestronFirstBoot.check_first_boot(
+            host, budget=config.discovery_probe_timeout,
+            web_ports=first_boot_web_ports(config))
+    if first_boot:
+        console.print(
+            "[yellow][WARN][/yellow] This device is in first-boot state and has "
+            "no account yet. Provision it first, then install the certificate."
+        )
         _pause()
         return
 
-    cert_ext = cert_file.suffix.lower()
-    needs_password = cert_ext in (".pfx", ".p12")
-
-    key_password = ""
-    if needs_password:
-        key_password = questionary.password(
-            "Private key password (for PFX/P12):"
-        ).ask() or ""
-
-    # Optional intermediate cert
-    inter_default = config.certificates.intermediate_file
-    inter_path = questionary.path(
-        "Intermediate CA cert (blank to skip):",
-        default=inter_default,
-    ).ask()
-
-    # Optional root CA cert
-    root_default = config.certificates.root_ca_file
-    root_path = questionary.path(
-        "Root CA cert (blank to skip):",
-        default=root_default,
-    ).ask()
-
-    console.print()
-    console.print("[bold]Installation plan:[/bold]")
-    console.print(f"  Certificate:   {cert_file.name} → WEBSERVER store")
-    if inter_path and Path(inter_path).expanduser().is_file():
-        console.print(f"  Intermediate:  {Path(inter_path).name} → INTERMEDIATE store")
-    if root_path and Path(root_path).expanduser().is_file():
-        console.print(f"  Root CA:       {Path(root_path).name} → ROOT store")
-    console.print("  SSL mode:      CA (activate CA-signed)")
-    console.print()
-
-    confirm = questionary.confirm("Proceed with installation?").ask()
-    if not confirm:
+    plan = _prompt_certificate_plan(config)
+    if plan is None:
+        _pause()
         return
 
-    try:
-        # Upload cert file
-        console.print("\n[cyan]Uploading certificate file…[/cyan]")
-        if not sftp_upload(host, username, password, str(cert_file), "/user", console, use_key_auth=config.ssh_key_auth):
-            _pause()
-            return
+    if not questionary.confirm("Proceed with installation?", default=False).ask():
+        return
 
-        # Upload intermediate cert if provided
-        if inter_path:
-            inter_file = Path(inter_path).expanduser()
-            if inter_file.is_file():
-                console.print("\n[cyan]Uploading intermediate CA…[/cyan]")
-                sftp_upload(host, username, password, str(inter_file), "/user", console, use_key_auth=config.ssh_key_auth)
-
-        # Upload root CA if provided
-        if root_path:
-            root_file = Path(root_path).expanduser()
-            if root_file.is_file():
-                console.print("\n[cyan]Uploading root CA…[/cyan]")
-                sftp_upload(host, username, password, str(root_file), "/user", console, use_key_auth=config.ssh_key_auth)
-
-        # Install via SSH commands
-        with CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth) as ssh:
-            # Install root CA first (if provided)
-            if root_path:
-                root_file = Path(root_path).expanduser()
-                if root_file.is_file():
-                    console.print("\n[cyan]Installing root CA into ROOT store…[/cyan]")
-                    out = ssh.send_command(
-                        f"CERTIFICATE ADDF {root_file.name} ROOT", timeout=30
-                    )
-                    console.print(f"  {out.strip()}")
-
-            # Install intermediate (if provided)
-            if inter_path:
-                inter_file = Path(inter_path).expanduser()
-                if inter_file.is_file():
-                    console.print("\n[cyan]Installing intermediate into INTERMEDIATE store…[/cyan]")
-                    out = ssh.send_command(
-                        f"CERTIFICATE ADDF {inter_file.name} INTERMEDIATE", timeout=30
-                    )
-                    console.print(f"  {out.strip()}")
-
-            # Install webserver cert
-            console.print("\n[cyan]Installing certificate into WEBSERVER store…[/cyan]")
-            addf_cmd = f"CERTIFICATE ADDF {cert_file.name} WEBSERVER"
-            if needs_password and key_password:
-                addf_cmd += f" {key_password}"
-            out = ssh.send_command(addf_cmd, timeout=30)
-            console.print(f"  {out.strip()}")
-
-            # Activate CA-signed SSL
-            console.print("\n[cyan]Activating CA-signed SSL…[/cyan]")
-            ssl_cmd = "SSL CA"
-            if needs_password and key_password:
-                ssl_cmd += f" -P:{key_password}"
-            out = ssh.send_command(ssl_cmd, timeout=30)
-            console.print(f"  {out.strip()}")
-
-            console.print("\n[green][OK][/green] Certificate installation complete.")
-
-    except Exception as e:
-        console.print(f"\n[red][FAIL][/red] Installation failed: {e}")
+    console.print()
+    result = install_certificate(
+        host, username, password, plan, use_key_auth=config.ssh_key_auth,
+        on_step=lambda text: console.print(f"[cyan]{escape(text)}…[/cyan]"),
+    )
+    console.print()
+    if result.success:
+        console.print("[green][OK][/green] Certificate installed and CA-signed SSL activated.")
+    else:
+        console.print(f"[red][FAIL][/red] {escape(result.detail)}")
+        if not result.ssl_changed:
+            console.print("[dim]The device's SSL mode was not changed.[/dim]")
+    for note in result.notes:
+        console.print(f"  [dim]{escape(note)}[/dim]")
 
     _pause()
 
@@ -2716,108 +2691,50 @@ def _flow_bulk_deploy_cert(
     config: Config,
 ) -> None:
     """Deploy a certificate to multiple devices in parallel."""
-    from pathlib import Path
-
-    from .ssh import CrestronSSH, sftp_upload
-
     _header("Deploy Certificate to Devices")
 
-    console.print(f"[cyan]{len(devices)}[/cyan] device(s) selected.\n")
-
-    # Certificate file
-    cert_default = config.certificates.cert_file
-    cert_path = questionary.path(
-        "Certificate file (.pem, .cer, .crt, .pfx, .p12):",
-        default=cert_default,
-    ).ask()
-    if not cert_path:
+    # A first-boot device has no account to log in with.
+    skipped = [d for d in devices if d.is_first_boot]
+    targets = [d for d in devices if not d.is_first_boot]
+    console.print(f"[cyan]{len(devices)}[/cyan] device(s) selected.")
+    if skipped:
+        console.print(
+            f"[yellow][WARN][/yellow] {len(skipped)} of them are in first-boot "
+            "state and will be skipped — provision them first."
+        )
+    console.print()
+    if not targets:
         return
 
-    cert_file = Path(cert_path).expanduser()
-    if not cert_file.is_file():
-        console.print(f"[red][FAIL][/red] File not found: {cert_file}")
+    plan = _prompt_certificate_plan(config)
+    if plan is None:
         return
-
-    cert_ext = cert_file.suffix.lower()
-    needs_password = cert_ext in (".pfx", ".p12")
-
-    key_password = ""
-    if needs_password:
-        key_password = questionary.password(
-            "Private key password (for PFX/P12):"
-        ).ask() or ""
-
-    # Optional intermediate/root
-    inter_path = questionary.path(
-        "Intermediate CA cert (blank to skip):",
-        default=config.certificates.intermediate_file,
-    ).ask()
-
-    root_path = questionary.path(
-        "Root CA cert (blank to skip):",
-        default=config.certificates.root_ca_file,
-    ).ask()
 
     confirm = questionary.confirm(
-        f"Deploy certificate to {len(devices)} device(s)?"
+        f"Deploy this certificate to {len(targets)} device(s)?", default=False,
     ).ask()
     if not confirm:
         return
 
-    # Deploy to each device
-    results: list[tuple[str, bool, str]] = []
-
-    def _deploy_one(dev: Device) -> tuple[str, bool, str]:
+    def _deploy_one(dev: Device) -> tuple[str, CertificateResult]:
         host = dev.ip or dev.hostname
-        try:
-            # Upload files
-            if not sftp_upload(host, username, password, str(cert_file), "/user", use_key_auth=config.ssh_key_auth):
-                return host, False, "SFTP upload failed"
+        return host, install_certificate(
+            host, username, password, plan, use_key_auth=config.ssh_key_auth)
 
-            if inter_path:
-                inter = Path(inter_path).expanduser()
-                if inter.is_file():
-                    sftp_upload(host, username, password, str(inter), "/user", use_key_auth=config.ssh_key_auth)
-
-            if root_path:
-                root = Path(root_path).expanduser()
-                if root.is_file():
-                    sftp_upload(host, username, password, str(root), "/user", use_key_auth=config.ssh_key_auth)
-
-            # Install via SSH
-            with CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth) as ssh:
-                if root_path:
-                    root = Path(root_path).expanduser()
-                    if root.is_file():
-                        ssh.send_command(
-                            f"CERTIFICATE ADDF {root.name} ROOT", timeout=30
-                        )
-
-                if inter_path:
-                    inter = Path(inter_path).expanduser()
-                    if inter.is_file():
-                        ssh.send_command(
-                            f"CERTIFICATE ADDF {inter.name} INTERMEDIATE", timeout=30
-                        )
-
-                addf_cmd = f"CERTIFICATE ADDF {cert_file.name} WEBSERVER"
-                if needs_password and key_password:
-                    addf_cmd += f" {key_password}"
-                ssh.send_command(addf_cmd, timeout=30)
-
-                ssl_cmd = "SSL CA"
-                if needs_password and key_password:
-                    ssl_cmd += f" -P:{key_password}"
-                ssh.send_command(ssl_cmd, timeout=30)
-
-            return host, True, "OK"
-        except Exception as e:
-            return host, False, str(e)[:60]
-
+    results: list[tuple[str, CertificateResult]] = [
+        (d.ip or d.hostname,
+         CertificateResult(False, "Skipped — first boot; provision it first"))
+        for d in skipped
+    ]
     with console.status("Deploying certificates…", spinner="dots"):
-        with ThreadPoolExecutor(max_workers=_parallel_workers(len(devices))) as pool:
-            futures = [pool.submit(_deploy_one, dev) for dev in devices]
-            results = [f.result() for f in futures]
+        with ThreadPoolExecutor(max_workers=_parallel_workers(len(targets))) as pool:
+            futures = {pool.submit(_deploy_one, dev): dev for dev in targets}
+            for future, dev in futures.items():
+                try:
+                    results.append(future.result())
+                except Exception as exc:  # one device must not end the run
+                    results.append((dev.ip or dev.hostname,
+                                    CertificateResult(False, str(exc)[:80])))
 
     # Show results
     table = Table(title="Certificate Deployment Results", border_style="cyan")
@@ -2825,11 +2742,21 @@ def _flow_bulk_deploy_cert(
     table.add_column("Result", min_width=10)
     table.add_column("Detail", min_width=30)
 
-    for host, success, detail in results:
-        status = "[green]✓ OK[/green]" if success else "[red]✗ Failed[/red]"
-        table.add_row(host, status, detail)
+    for host, result in sorted(results, key=lambda r: r[0]):
+        status = "[green]✓ OK[/green]" if result.success else "[red]✗ Failed[/red]"
+        detail = result.detail
+        if not result.success and result.ssl_changed:
+            detail += " [SSL mode may have changed]"
+        for note in result.notes:
+            if "private key" in note:
+                detail += f" — {note}"
+        table.add_row(escape(host), status, escape(detail))
 
     console.print(table)
+    failed = sum(1 for _h, r in results if not r.success)
+    if failed:
+        console.print(f"\n[red][FAIL][/red] {failed} of {len(results)} device(s) "
+                      "did not get the certificate.")
 
 
 # --------------------------------------------------------------------------- #
