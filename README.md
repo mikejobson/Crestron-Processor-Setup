@@ -19,7 +19,7 @@ Cross-platform interactive console for Crestron processor provisioning. Discover
   1. **Account Creation** — Detects first-boot state; creates admin account or verifies existing credentials
   2. **Public Key Upload** — SFTP `.pub` key to `/user/`
   3. **Configuration** — Timezone, NTP, web ports, login lockout policy, FIPS mode
-  4. **Network Configuration** — DHCP or static IP with subnet, gateway, and DNS
+  4. **Network Configuration** — DHCP or static IP with subnet, gateway, and DNS. Static settings are checked before anything is sent (valid addresses, gateway inside the subnet, address not already answering on the network), and the step only passes once the device answers on its new address
   5. **Reboot** — Sends `REBOOT` and polls until back online
   6. **Firmware Upload** — Off unless you answer Yes to "Also install newer firmware?" (default from `install_firmware`). Uploads `.puf` to `/firmware/` only when the installed version could be read and the package is strictly newer
 
