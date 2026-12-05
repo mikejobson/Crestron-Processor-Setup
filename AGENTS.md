@@ -80,6 +80,9 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 - Certificates go through `certificates.install_certificate()`. `SSL CA` is sent only after the WEBSERVER add was accepted; certificate replies are judged with `reply_problem()` because they do not all say `ERROR`. File names and the key password become words of a console command, so `plan_problems()` refuses any that would split or extend it.
 - `resolve_profile()` raises `UnknownProfileError` for a name that is not defined. Never catch it and continue with the defaults: a profile exists to keep settings off a device.
 - `FIPSMODE ON` is not in the command reference (only `OFF`; `RESTORE` enables FIPS). The config accepts it and `models.setting_warnings()` flags it.
+- `sys.stderr`, logger levels and `SSH_AUTH_SOCK` are process-wide and devices are worked in parallel. `_quiet_ssh()` is reference-counted for that reason, and the agent socket is set once by `ssh._use_configured_agent()`. Do not save-and-restore process-wide state around a per-device call.
+- IP IDs are hexadecimal. Keep them as the two hex digits the device prints (`cli._cip_id()`); never `int()` them. `IPTABLE -C` requires `-P:program`.
+- Text from a device or an exception goes through `rich.markup.escape()` before it is printed; a reply such as `[OFF]` is otherwise read as markup.
 - Never check first-boot state in a serial loop over discovered devices — use `CrestronFirstBoot.check_first_boot_batch` (or `cli._check_first_boot_states`), which fans out across a thread pool with a per-device time budget.
 
 ## Testing

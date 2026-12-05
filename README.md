@@ -277,11 +277,11 @@ certificates:
 View and manage CIP IP table entries on a device. Available from the main menu ("IP Table Management") or the Discover flow ("IP Table" action on a single device).
 
 - **View IP Table** — Shows all entries in a formatted table with coloured online/offline status
-- **Add Master Entry** — Add a master (gateway) entry with CIP ID and hostname or IP
+- **Add Master Entry** — Add a master (gateway) entry with IP ID and hostname or IP. IP IDs are entered and shown in hexadecimal, 03 to FE, as the device uses them (`10` is sixteen)
 - **Remove Master Entry** — Select entries to remove from a checkbox list
 - **Add Peer Entry** — Add a peer entry with CIP ID, hostname/IP, and program number
 - **Remove Peer Entry** — Select peer entries to remove
-- **Clear IP Table** — Clear all entries for a program (with confirmation)
+- **Clear IP Table** — Clear all entries for one program, 1 to 10 (with confirmation). The device has no "all programs" form
 - **Save to Flash** — Persist changes so they survive reboots
 
 ### Configuration Profiles
