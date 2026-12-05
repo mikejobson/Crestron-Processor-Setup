@@ -1,13 +1,13 @@
 ❯ ssh crestron@mc4
-The authenticity of host 'mc4 (172.16.100.193)' can't be established.
-ECDSA key fingerprint is: SHA256:2167LZp6AjCAcLWKEPyQuTwi82Xso1PDlcGqWcQp3+I
+The authenticity of host 'mc4 (192.0.2.10)' can't be established.
+ECDSA key fingerprint is: SHA256:<host-key-fingerprint>
 This key is not known by any other names.
 Are you sure you want to continue connecting (yes/no/[fingerprint])? yes
 Warning: Permanently added 'mc4' (ECDSA) to the list of known hosts.
 Device is in first boot mode.  Please enter the default user name and password.  You will then be prompted to create a new user.
 crestron@mc4's password:
 Please create a local administrator account.
-Username: mike
+Username: admin
 
 Password: **********
 
@@ -17,16 +17,16 @@ AUTHENTICATION is now ON.
 
 MC4>Connection to mc4 closed.
 
-❯ ssh mike@mc4
-mike@mc4's password:
+❯ ssh admin@mc4
+admin@mc4's password:
 
 MC4 Control Console
 
 MC4>
 
 
-❯ ssh mike@mc4
-mike@mc4's password:
+❯ ssh admin@mc4
+admin@mc4's password:
 
 MC4 Control Console
 
@@ -103,11 +103,11 @@ MC4>bye
 Disconnecting Bye....
 Connection to mc4 closed.
 
-MC4>ADDPUBKEYTOUSER -N:mike -K:mikejobson.pub
+MC4>ADDPUBKEYTOUSER -N:admin -K:admin.pub
 The key has been successfully added to the user
 
 MC4>ver -v
-MC4 Cntrl Eng [v2.8006.00284 (Mar  2 2026), %MC4X137884] @E-00107f9c9693
+MC4 Cntrl Eng [v2.8006.00284 (Mar  2 2026), %MC4X000000] @E-00107f000000
 Build: Mar  2 2026  (590828)
 Updater: 2.8006.00284
 Bootloader: 02.019.000
@@ -125,7 +125,7 @@ Revision ID: 0x0000
 CPU ID: 0x0008
 Ethernet Phy: Rev1
 PUF: 2.8006.00284.01
-SerialNumber: MC4X137884
+SerialNumber: MC4X000000
 ModelName: MC4
 IOPVersion: FPGA [v15] slot:6
 MC4-SetupProgram: 7.0400.0002

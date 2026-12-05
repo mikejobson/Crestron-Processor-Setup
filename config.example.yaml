@@ -11,6 +11,15 @@
 # If key auth fails, falls back to password prompt automatically.
 ssh_key_auth: true
 
+# What to do when a device shows a different SSH host key from the one the
+# tool recorded for that address (keys are kept in "known_hosts" beside this
+# file; forget one under Settings → SSH Host Keys):
+#   strict      refuse it until the old key is forgotten (default)
+#   first-boot  also accept a new key from a device in first-boot state —
+#               for bench work where new units reuse one address
+#   off         check nothing
+host_key_checking: strict
+
 # ─── Provisioning ──────────────────────────────────────────────────────────
 
 # Timezone ID to set on processors (use TIMEZONE LIST on a processor to see options)
@@ -19,7 +28,8 @@ timezone: "33" # 33 = GMT Standard Time
 # NTP server for time synchronisation
 ntp_server: "pool.ntp.org"
 
-# SSH public key file to upload to processors (local path or URL)
+# SSH public key file to upload to processors (local path or https URL).
+# It must be a public key: a private key or any other file stops the run.
 # Examples:
 #   pubkey_file: "~/.ssh/id_rsa.pub"
 #   pubkey_file: "https://github.com/username.keys"

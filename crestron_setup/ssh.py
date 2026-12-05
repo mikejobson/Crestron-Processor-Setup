@@ -21,6 +21,8 @@ from rich.console import Console
 from rich.markup import escape
 import httpx
 
+from . import hostkeys
+
 # Regex matching the Crestron CLI prompt: MODEL> (e.g., CP4>, MC4>, TSW-1070>)
 PROMPT_RE = re.compile(rb"([A-Za-z0-9][-A-Za-z0-9]*[A-Za-z0-9])>")
 # Match the prompt at the end of output (possibly with trailing whitespace).
@@ -80,6 +82,31 @@ class FirstBootPromptError(NotAtPromptError):
     """
 
 
+class HostKeyChanged(CrestronError):
+    """The device at this address is not the one seen there before.
+
+    Raised before any login is attempted, so nothing — no password, no
+    command — has been sent to whatever answered.
+    """
+
+    def __init__(self, host: str, got: paramiko.PKey | None = None,
+                 expected: paramiko.PKey | None = None):
+        self.host = host
+        detail = ""
+        if got is not None and expected is not None:
+            detail = (f" (now {hostkeys.fingerprint(got)}, recorded "
+                      f"{hostkeys.fingerprint(expected)})")
+        super().__init__(f"{host}: {HOST_KEY_CHANGED_TEXT}{detail}")
+
+
+HOST_KEY_CHANGED_TEXT = (
+    "the SSH host key is not the one recorded for this address, so nothing "
+    "was sent. If the device was replaced or factory-restored, forget the "
+    "old key (Settings → SSH Host Keys) and try again; if not, something "
+    "else is answering on this address"
+)
+
+
 class CommandError(CrestronError):
     """The device answered a command with an error."""
 
@@ -129,6 +156,22 @@ def redact_command(command: str) -> str:
 LOGIN_OK = "ok"
 LOGIN_REFUSED = "refused"
 LOGIN_UNREACHABLE = "unreachable"
+# The address answered with a different host key from the one recorded.
+# Like a refusal it is final: asking again will not change the answer.
+LOGIN_KEY_CHANGED = "key-changed"
+
+
+def new_client(first_boot: bool = False, probe: bool = False) -> paramiko.SSHClient:
+    """An SSHClient that checks the device's host key (see ``hostkeys``).
+
+    Every connection the tool makes starts here.  ``first_boot`` is for the
+    session that creates the first account on a factory-fresh device, and
+    ``probe`` for one that only looks at the login banner.
+    """
+    client = paramiko.SSHClient()
+    client._crestron_host_key_policy = hostkeys.prepare(
+        client, hostkeys.trust_for(first_boot=first_boot, probe=probe))
+    return client
 
 PORT_PROBE_TIMEOUT = 1.5        # TCP connect probe before a real handshake
 FIRST_BOOT_BUDGET = 10.0        # Per-device wall-clock budget (seconds)
@@ -166,8 +209,7 @@ class CrestronSSH:
         admin account to be created, and NotAtPromptError if no console
         prompt appears — in neither case is it safe to send commands.
         """
-        self.client = paramiko.SSHClient()
-        self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        self.client = new_client()
         _connect_client(self.client, self.host, self.username, self.password,
                         timeout=timeout, use_key_auth=self.use_key_auth)
         self.channel = self.client.invoke_shell(width=200, height=50)
@@ -348,16 +390,26 @@ class CrestronFirstBoot:
         if any(c in new_user + new_pass for c in "\r\n\x00"):
             return False
 
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        # In "first-boot" mode a new key is accepted here and takes the
+        # place of the old one; otherwise a changed key stops the run
+        # before the new administrator password is typed into it.
+        client = new_client(first_boot=True)
         try:
             client.connect(
                 host, username="crestron", password="",
                 timeout=CONNECT_TIMEOUT, look_for_keys=False, allow_agent=False,
             )
+        except paramiko.BadHostKeyException as exc:
+            client.close()
+            raise HostKeyChanged(host, exc.key, exc.expected_key) from None
         except (paramiko.AuthenticationException, paramiko.SSHException, OSError):
             client.close()
             return False
+        policy = getattr(client, "_crestron_host_key_policy", None)
+        if console and getattr(policy, "replaced", False):
+            console.print(
+                f"[yellow][WARN][/yellow] {escape(host)} showed a new SSH host "
+                "key; accepted because the device is in first-boot state.")
 
         channel = None
         try:
@@ -530,8 +582,9 @@ def _check_first_boot_ssh(host: str, timeout: float = FIRST_BOOT_SSH_TIMEOUT) ->
     misreport a first-boot device as already provisioned.
     """
     deadline = time.monotonic() + timeout
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    # Nothing but the factory login is sent here, and a restored device may
+    # have a new key, so this look is neither checked nor recorded.
+    client = new_client(probe=True)
     try:
         client.connect(
             host, username="crestron", password="",
@@ -695,8 +748,17 @@ def _connect_client(
     reported once, not dialled a second time.
 
     Raises paramiko.AuthenticationException when the device refused the
-    login, and any other paramiko/OS error when it could not be reached.
+    login, HostKeyChanged when it is not the device seen at this address
+    before, and any other paramiko/OS error when it could not be reached.
     """
+    try:
+        _connect_checked(client, host, username, password, timeout, use_key_auth)
+    except paramiko.BadHostKeyException as exc:
+        raise HostKeyChanged(host, exc.key, exc.expected_key) from None
+
+
+def _connect_checked(client: paramiko.SSHClient, host: str, username: str,
+                     password: str, timeout: int, use_key_auth: bool) -> None:
     if use_key_auth:
         # Point paramiko at a custom agent (1Password, Secretive, etc.)
         _use_configured_agent()
@@ -743,8 +805,7 @@ def sftp_upload(host: str, username: str, password: str,
         return False
 
     remote_path = f"{remote_dir}/{local.name}"
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client = new_client()
 
     try:
         _connect_client(client, host, username, password,
@@ -762,7 +823,7 @@ def sftp_upload(host: str, username: str, password: str,
         return True
     except Exception as e:
         if console:
-            console.print(f"[red][FAIL][/red] SFTP upload failed: {e}")
+            console.print(f"[red][FAIL][/red] SFTP upload failed: {escape(str(e))}")
         return False
     finally:
         client.close()
@@ -771,8 +832,7 @@ def sftp_upload(host: str, username: str, password: str,
 def sftp_remove(host: str, username: str, password: str, remote_path: str,
                 use_key_auth: bool = False) -> bool:
     """Delete one file from the processor.  True if it is gone afterwards."""
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client = new_client()
     try:
         _connect_client(client, host, username, password,
                         use_key_auth=use_key_auth)
@@ -796,17 +856,19 @@ def probe_login(host: str, username: str, password: str,
     """Try one login and say what happened.
 
     Returns LOGIN_OK, LOGIN_REFUSED (the device answered and rejected the
-    credentials) or LOGIN_UNREACHABLE (no SSH answer at all).  A caller that
-    polls must stop at LOGIN_REFUSED.
+    credentials), LOGIN_KEY_CHANGED (the host key is not the one recorded,
+    so no login was attempted) or LOGIN_UNREACHABLE (no SSH answer at all).
+    A caller that polls may only repeat LOGIN_UNREACHABLE.
     """
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client = new_client()
     try:
         _connect_client(client, host, username, password,
                         timeout=timeout, use_key_auth=use_key_auth)
         return LOGIN_OK
     except paramiko.AuthenticationException:
         return LOGIN_REFUSED
+    except HostKeyChanged:
+        return LOGIN_KEY_CHANGED
     except Exception:
         return LOGIN_UNREACHABLE
     finally:
@@ -834,8 +896,7 @@ def sftp_download(host: str, username: str, password: str,
     filename = remote_path.rstrip("/").split("/")[-1]
     local_file = local_dest / filename
 
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client = new_client()
 
     try:
         _connect_client(client, host, username, password,
@@ -853,7 +914,7 @@ def sftp_download(host: str, username: str, password: str,
         return local_file
     except Exception as e:
         if console:
-            console.print(f"[red][FAIL][/red] SFTP download failed: {e}")
+            console.print(f"[red][FAIL][/red] SFTP download failed: {escape(str(e))}")
         return None
     finally:
         client.close()

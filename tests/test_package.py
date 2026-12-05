@@ -14,6 +14,7 @@ MODULES = [
     "crestron_setup.ctp",
     "crestron_setup.discovery",
     "crestron_setup.firmware",
+    "crestron_setup.hostkeys",
     "crestron_setup.models",
     "crestron_setup.provisioning",
     "crestron_setup.ssh",

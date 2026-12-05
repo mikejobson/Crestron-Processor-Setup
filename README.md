@@ -52,6 +52,8 @@ chmod +x crestron-setup-macos
 sudo mv crestron-setup-macos /usr/local/bin/crestron-setup
 ```
 
+Each release also carries `checksums.txt` (SHA-256). **Update Now** in the menu downloads the new binary, checks it against that file and keeps the running version if they differ or the release has no checksum.
+
 ### Scoop (Windows)
 
 ```powershell
@@ -108,6 +110,9 @@ Copy `config.example.yaml` to get started. Key settings:
 | `dns_servers`      | _(empty)_                | DNS servers offered as the default in the bulk settings push             |
 | `default_username` | _(empty)_                | Pre-filled username for SSH connection prompts                           |
 | `ssh_key_auth`     | `true`                   | Try SSH key auth (agent + key files) before prompting for password       |
+| `host_key_checking`| `strict`                 | What to do when a device shows a different SSH host key: `strict`, `first-boot` or `off` (see below) |
+
+The config file is saved readable only by your account (it can hold firmware-server tokens). Keep your own `config.yaml`, batch files and certificates out of version control — the repository's `.gitignore` covers the usual names.
 
 The file is checked when the tool starts. A misspelt setting name, a value of the wrong kind (`web_port: eighty`) or a file that is not valid YAML stops the tool with a list of what to fix; it does not start on defaults. Values are read as typed: `fips_mode: OFF` is the text OFF and `timezone: 033` is 033, whether or not they are in quotes.
 
@@ -156,6 +161,29 @@ ssh_key_auth: true
 ```
 
 When connecting, you'll be asked whether to enter a password or use key auth only. If key auth fails, the tool falls back to password authentication.
+
+### SSH Host Keys
+
+The tool sends administrator passwords to whatever answers on an address, so it remembers each device's SSH host key the first time it connects and refuses a different key afterwards — before any login is tried, so nothing is sent and no login attempt is used up. The keys are kept in a `known_hosts` file of the tool's own, next to the config file; your `~/.ssh/known_hosts` is not read or changed.
+
+When a device is refused because its key changed:
+
+- If you replaced or factory-restored it, open **Settings → SSH Host Keys**, forget that address and run again. (A restore done with this tool forgets the key for you.)
+- If you did not, something else is answering on that address. Find out what before giving it a password.
+
+`host_key_checking` sets how strict this is:
+
+| Value        | A device seen before shows a new key                                                             |
+| ------------ | ------------------------------------------------------------------------------------------------ |
+| `strict`     | Refused until you forget the old key. The default.                                               |
+| `first-boot` | Accepted only if the device is in first-boot state. For bench work where new units reuse one address. Anything that looks factory-fresh is then given the new administrator password. |
+| `off`        | Nothing is checked or remembered.                                                                |
+
+The first connection to an address is always trusted — the tool has nothing to compare it with. Provision new devices on a network you control.
+
+### Public Key
+
+`pubkey_file` is the key that gets administrator access to every device you provision, so the file is checked before anything is sent: a private key (`id_rsa` typed for `id_rsa.pub`) or a file that is not a key stops the run, and a URL must be `https`. The key's type, fingerprint and comment are shown beside the upload step and in the dry run.
 
 ### Firmware Server API
 

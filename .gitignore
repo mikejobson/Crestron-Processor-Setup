@@ -5,3 +5,18 @@ __pycache__/
 dist/
 build/
 crestron_setup/_version.py
+
+# Site data: these hold device addresses, account names, passwords and
+# private keys.  The examples/ folder holds the templates that are tracked.
+/config.yaml
+/batch*.csv
+/batch*.yaml
+/batch*.yml
+/devices*.csv
+/devices*.yaml
+/devices*.yml
+known_hosts
+*.pfx
+*.p12
+*.key
+*.pem

@@ -33,6 +33,9 @@ class RecordingClient:
     def set_missing_host_key_policy(self, _policy):
         pass
 
+    def get_host_keys(self):
+        return paramiko.HostKeys()
+
     def connect(self, host, **kwargs):
         self.calls.append(kwargs)
         outcome = self.outcomes.pop(0) if self.outcomes else None

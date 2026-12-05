@@ -326,6 +326,15 @@ def resolve_profile(profile_name: str | None, config: Config) -> ResolvedProfile
     )
 
 
+# host_key_checking values.  "strict" refuses any changed key; "first-boot"
+# also accepts a new key from a device in first-boot state (a replaced or
+# factory-restored unit on a reused address); "off" checks nothing.
+HOST_KEYS_STRICT = "strict"
+HOST_KEYS_FIRST_BOOT = "first-boot"
+HOST_KEYS_OFF = "off"
+HOST_KEY_MODES = (HOST_KEYS_STRICT, HOST_KEYS_FIRST_BOOT, HOST_KEYS_OFF)
+
+
 def setting_warnings(config: Config) -> list[str]:
     """Things about ``config`` an operator should know before a run.
 
@@ -351,6 +360,15 @@ def setting_warnings(config: Config) -> list[str]:
                 warnings.append(
                     f"{fld} is 0 in {where}: the device allows unlimited {what} "
                     "login attempts (no lockout).")
+    if config.host_key_checking == HOST_KEYS_OFF:
+        warnings.append(
+            "host_key_checking is off: passwords are sent to whatever answers "
+            "on an address, without checking it is the device seen before.")
+    elif config.host_key_checking == HOST_KEYS_FIRST_BOOT:
+        warnings.append(
+            "host_key_checking is first-boot: anything that presents itself as "
+            "a factory-fresh device is given the new administrator password, "
+            "even on an address where another device was seen before.")
     return warnings
 
 
@@ -411,3 +429,6 @@ class Config:
     certificates: CertificateConfig = field(default_factory=CertificateConfig)
     default_username: str = ""
     ssh_key_auth: bool = True
+    # What to do when a device shows a different SSH host key from the one
+    # recorded for its address: see HOST_KEY_MODES.
+    host_key_checking: str = HOST_KEYS_STRICT

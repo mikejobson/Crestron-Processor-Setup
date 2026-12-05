@@ -29,6 +29,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from . import hostkeys
 from .certificates import (
     CertificatePlan,
     CertificateResult,
@@ -40,6 +41,9 @@ from .config import ConfigError, load_config, save_config, setting_problem
 from .discovery import discover_devices, print_device_table
 from .firmware import cache_info, clear_cache, download_firmware, find_local_firmware
 from .models import (
+    HOST_KEYS_FIRST_BOOT,
+    HOST_KEYS_OFF,
+    HOST_KEYS_STRICT,
     SKIP,
     CommonSettings,
     Config,
@@ -340,6 +344,7 @@ def main() -> None:
             console.print(f"  • {escape(problem)}")
         console.print("\n[dim]Fix the file and start again. Nothing was contacted.[/dim]")
         raise SystemExit(2) from None
+    hostkeys.configure(config.host_key_checking)
 
     # Start update check in background so it doesn't slow startup
     _install_method = detect_install_method()
@@ -359,6 +364,9 @@ def main() -> None:
         _banner()
         for warning in setting_warnings(config):
             console.print(f"[yellow][WARN][/yellow] {escape(warning)}\n")
+        if hostkeys.store_problem():
+            console.print(
+                f"[yellow][WARN][/yellow] {escape(hostkeys.store_problem())}\n")
 
         menu_choices = [
             questionary.Choice("Discover Devices", value="discover"),
@@ -3350,18 +3358,15 @@ def _activate_new_account(host: str, username: str, password: str) -> None:
     password.  We automate this by re-setting the same password so the
     user can log in without interruption.
     """
-    import paramiko
-    from .ssh import _read_until, CONNECT_TIMEOUT
+    from .ssh import _connect_client, _read_until, new_client, CONNECT_TIMEOUT
 
     console.print("[cyan][INFO][/cyan] Activating account…", end=" ")
-    client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client = new_client()
     try:
-        client.connect(
-            host, username=username, password=password,
-            timeout=CONNECT_TIMEOUT, look_for_keys=False, allow_agent=False,
-        )
+        _connect_client(client, host, username, password,
+                        timeout=CONNECT_TIMEOUT)
     except Exception as exc:
+        client.close()
         console.print(f"[yellow][WARN][/yellow] Could not activate: {escape(str(exc))}")
         return
 
@@ -3594,14 +3599,18 @@ def _account_manage_pubkey(ssh: "CrestronSSH", config: Config,
         return
 
     # Resolve the key file (handles URLs and local paths)
-    from .provisioning import _resolve_pubkey
-    key_path = _resolve_pubkey(key_source)
+    from .provisioning import PublicKeyError, _pubkey_label, _resolve_pubkey
+    try:
+        key_path = _resolve_pubkey(key_source)
+    except PublicKeyError as exc:
+        console.print(f"[red][FAIL][/red] {escape(str(exc))}. Nothing was sent.")
+        return
     if not key_path or not key_path.exists():
-        console.print(f"[red][FAIL][/red] Key file not found: {key_source}")
+        console.print(f"[red][FAIL][/red] Key file not found: {escape(key_source)}")
         return
 
     # Upload the key file via SFTP to /user/
-    console.print(f"  Uploading {key_path.name} to /user/…")
+    console.print(f"  Uploading {escape(_pubkey_label(key_path))} to /user/…")
     if not sftp_upload(host, login_user, login_pass, str(key_path),
                        "/user", use_key_auth=config.ssh_key_auth):
         console.print("[red][FAIL][/red] Key upload failed.")
@@ -3767,6 +3776,8 @@ def _flow_settings(config: Config) -> Config:
         console.print(f"  Profiles:            {len(config.profiles)} configured")
         console.print(f"  Default Username:    {config.default_username or '(not set)'}")
         console.print(f"  SSH Key Auth:        {'enabled' if config.ssh_key_auth else 'disabled'}")
+        console.print(f"  Host Key Checking:   {config.host_key_checking} "
+                      f"({len({row[0] for row in hostkeys.known()})} device(s) remembered)")
         console.print()
 
         action = questionary.select(
@@ -3775,6 +3786,7 @@ def _flow_settings(config: Config) -> Config:
                 questionary.Choice("Edit a setting", value="edit"),
                 questionary.Choice("Manage Profiles", value="profiles"),
                 questionary.Choice("Add firmware URL", value="add_fw"),
+                questionary.Choice("SSH Host Keys", value="host_keys"),
                 questionary.Choice("Save to disk", value="save"),
                 questionary.Choice("Back to main menu", value="back"),
             ],
@@ -3788,11 +3800,61 @@ def _flow_settings(config: Config) -> Config:
             config = _flow_manage_profiles(config)
         elif action == "add_fw":
             config = _add_firmware_url(config)
+        elif action == "host_keys":
+            _flow_host_keys()
         elif action == "save":
             path = save_config(config)
             console.print(f"[green][OK][/green] Config saved to {path}")
+        hostkeys.configure(config.host_key_checking)
 
     return config
+
+
+def _flow_host_keys() -> None:
+    """Show the SSH host keys recorded for devices, and forget some."""
+    while True:
+        rows = hostkeys.known()
+        hosts = sorted({row[0] for row in rows})
+        console.print()
+        if not rows:
+            console.print("[dim]No device has been remembered yet.[/dim]")
+            _pause()
+            return
+        table = Table(title="Remembered SSH Host Keys")
+        table.add_column("Address", style="cyan")
+        table.add_column("Key Type", style="dim")
+        table.add_column("Fingerprint")
+        for host, keytype, fingerprint in rows:
+            table.add_row(escape(host), escape(keytype), escape(fingerprint))
+        console.print(table)
+        console.print(f"[dim]{escape(str(hostkeys.known_hosts_path()))}[/dim]")
+
+        action = questionary.select(
+            "SSH Host Keys",
+            choices=[
+                questionary.Choice("Forget one device", value="one"),
+                questionary.Choice("Forget all", value="all"),
+                questionary.Choice("Back", value="back"),
+            ],
+        ).ask()
+        if action is None or action == "back":
+            return
+        if action == "one":
+            host = questionary.select(
+                "Forget which device? Do this only for a device you know was "
+                "replaced or factory-restored.",
+                choices=hosts + ["Cancel"],
+            ).ask()
+            if host and host != "Cancel" and hostkeys.forget(host):
+                console.print(f"[green][OK][/green] Forgot {escape(host)}. Its "
+                              "key will be recorded again on the next connection.")
+        elif action == "all":
+            if questionary.confirm(
+                f"Forget all {len(hosts)} device(s)? Each will be trusted "
+                "afresh on its next connection.", default=False,
+            ).ask():
+                count = hostkeys.forget_all()
+                console.print(f"[green][OK][/green] Forgot {count} device(s).")
 
 
 def _edit_setting(config: Config) -> Config:
@@ -3810,6 +3872,7 @@ def _edit_setting(config: Config) -> Config:
             questionary.Choice("FIPS Mode", value="fips_mode"),
             questionary.Choice("Default Username", value="default_username"),
             questionary.Choice("SSH Key Auth", value="ssh_key_auth"),
+            questionary.Choice("Host Key Checking", value="host_key_checking"),
             questionary.Choice("Cancel", value="cancel"),
         ],
     ).ask()
@@ -3824,6 +3887,27 @@ def _edit_setting(config: Config) -> Config:
         config.ssh_key_auth = not config.ssh_key_auth
         state = "enabled" if config.ssh_key_auth else "disabled"
         console.print(f"[cyan][INFO][/cyan] SSH key auth {state}")
+        return config
+
+    if field == "host_key_checking":
+        picked = questionary.select(
+            "When a device shows a different SSH host key from last time:",
+            choices=[
+                questionary.Choice(
+                    "strict — refuse it until the old key is forgotten",
+                    value=HOST_KEYS_STRICT),
+                questionary.Choice(
+                    "first-boot — also accept a new key from a factory-fresh device",
+                    value=HOST_KEYS_FIRST_BOOT),
+                questionary.Choice("off — check nothing", value=HOST_KEYS_OFF),
+            ],
+            default=config.host_key_checking,
+        ).ask()
+        if picked:
+            config.host_key_checking = picked
+            for warning in setting_warnings(config):
+                if "host_key_checking" in warning:
+                    console.print(f"[yellow][WARN][/yellow] {escape(warning)}")
         return config
 
     current = getattr(config, field)
