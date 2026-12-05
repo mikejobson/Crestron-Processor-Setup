@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import socket
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -648,6 +649,32 @@ def _detect_agent_socket() -> str | None:
     return None
 
 
+_agent_lock = threading.Lock()
+_agent_configured = False
+
+
+def _use_configured_agent() -> None:
+    """Point this process at the agent named in ~/.ssh/config, once.
+
+    paramiko finds the agent only through the SSH_AUTH_SOCK environment
+    variable, which belongs to the whole process.  Setting it around each
+    connection and putting the old value back, as this once did, raced
+    between threads: one connection's restore removed the socket another
+    was about to use, and an unset variable was "restored" as an empty one.
+    It is now set a single time and left.
+    """
+    global _agent_configured
+    if _agent_configured:
+        return
+    with _agent_lock:
+        if _agent_configured:
+            return
+        sock = _detect_agent_socket()
+        if sock:
+            os.environ["SSH_AUTH_SOCK"] = sock
+        _agent_configured = True
+
+
 def _connect_client(
     client: paramiko.SSHClient,
     host: str,
@@ -671,11 +698,8 @@ def _connect_client(
     login, and any other paramiko/OS error when it could not be reached.
     """
     if use_key_auth:
-        # Detect custom agent sockets (1Password, Secretive, etc.)
-        custom_sock = _detect_agent_socket()
-        old_sock = os.environ.get("SSH_AUTH_SOCK", "")
-        if custom_sock:
-            os.environ["SSH_AUTH_SOCK"] = custom_sock
+        # Point paramiko at a custom agent (1Password, Secretive, etc.)
+        _use_configured_agent()
 
         try:
             client.connect(
@@ -694,9 +718,6 @@ def _connect_client(
                 raise paramiko.AuthenticationException(
                     "no SSH key was available and no password was given"
                 ) from exc
-        finally:
-            if custom_sock:
-                os.environ["SSH_AUTH_SOCK"] = old_sock
 
     if not password:
         raise paramiko.AuthenticationException("no password was given")

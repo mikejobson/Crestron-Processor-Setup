@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -141,21 +142,43 @@ def _resolve_pubkey(pubkey_file: str) -> Path | None:
         return path if path.exists() else None
 
 
+_QUIET_LOGGERS = ("paramiko", "paramiko.transport", "cryptography")
+_quiet_lock = threading.Lock()
+_quiet_depth = 0
+_quiet_saved: tuple[dict[str, int], object] | None = None
+
+
 @contextmanager
 def _quiet_ssh():
-    """Suppress paramiko/cryptography/ssh logging and stderr noise."""
-    loggers = ["paramiko", "paramiko.transport", "cryptography"]
-    saved = {name: logging.getLogger(name).level for name in loggers}
-    for name in loggers:
-        logging.getLogger(name).setLevel(logging.CRITICAL)
-    old_stderr = sys.stderr
-    sys.stderr = io.StringIO()
+    """Suppress paramiko/cryptography/ssh logging and stderr noise.
+
+    Safe to nest and to use from several threads at once.  The log levels
+    and ``sys.stderr`` are process-wide, so they are changed when the first
+    user enters and put back when the last one leaves.  Saving and
+    restoring them per call, as this once did, let two overlapping calls
+    restore each other's replacement and leave stderr discarded for the
+    rest of the run.
+    """
+    global _quiet_depth, _quiet_saved
+    with _quiet_lock:
+        if _quiet_depth == 0:
+            levels = {name: logging.getLogger(name).level for name in _QUIET_LOGGERS}
+            _quiet_saved = (levels, sys.stderr)
+            for name in _QUIET_LOGGERS:
+                logging.getLogger(name).setLevel(logging.CRITICAL)
+            sys.stderr = io.StringIO()
+        _quiet_depth += 1
     try:
         yield
     finally:
-        sys.stderr = old_stderr
-        for name, level in saved.items():
-            logging.getLogger(name).setLevel(level)
+        with _quiet_lock:
+            _quiet_depth -= 1
+            if _quiet_depth == 0 and _quiet_saved is not None:
+                levels, stderr = _quiet_saved
+                _quiet_saved = None
+                sys.stderr = stderr  # type: ignore[assignment]
+                for name, level in levels.items():
+                    logging.getLogger(name).setLevel(level)
 
 
 class _NullLive:

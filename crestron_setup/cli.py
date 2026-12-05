@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob as _glob_module
 import os
+import re
 import select
 import sys
 import time
@@ -1375,7 +1376,7 @@ def _deploy_project_single(
         con.print(f"[green][OK][/green] Project deployed to {host}")
 
     except Exception as e:
-        con.print(f"[red][FAIL][/red] Deploy to {host} failed: {e}")
+        con.print(f"[red][FAIL][/red] Deploy to {host} failed: {escape(str(e))}")
 
 
 def _deploy_project_worker(
@@ -1385,30 +1386,41 @@ def _deploy_project_worker(
     project_path: str,
     tracker: _StepTracker,
 ) -> bool:
-    """Deploy a CH5Z project in headless mode (for parallel execution)."""
-    from pathlib import Path as _Path
+    """Deploy a CH5Z project in headless mode (for parallel execution).
 
+    The tracker has two steps, "Upload" and "Deploy".  The device unpacks
+    the project itself once the transfer is accepted, so the second step
+    records that acceptance.
+    """
     from .ctp import CrestronCTP
 
     local = _Path(project_path).expanduser()
-
+    ctp = None
+    step = 0
     try:
-        tracker.start("Upload")
+        tracker.start(0, "Connecting…")
         ctp = CrestronCTP(host, username, password)
         ctp.connect()
 
         def _progress_cb(sent: int, total: int) -> None:
             pct = int(100 * sent / total) if total else 0
-            tracker.update(f"Upload ({pct}%)")
+            tracker.details[0] = f"{local.name} — {pct}%"
 
+        tracker.details[0] = f"{local.name} — 0%"
         ctp.upload_project(local, progress_callback=_progress_cb)
-        tracker.ok("Upload")
-        ctp.disconnect()
+        tracker.ok(0, local.name)
+        step = 1
+        tracker.ok(1, "Accepted by the device")
         return True
-
     except Exception as e:
-        tracker.fail(str(e))
+        tracker.fail(step, str(e)[:110] or type(e).__name__)
         return False
+    finally:
+        if ctp is not None:
+            try:
+                ctp.disconnect()
+            except Exception:
+                pass
 
 
 def _flow_deploy_project(config: Config) -> Config:
@@ -2077,7 +2089,7 @@ def _flow_cert_status(config: Config) -> None:
                 root_certs = ssh.send_command("CERTIFICATE LISTN ROOT", timeout=10)
                 inter_certs = ssh.send_command("CERTIFICATE LISTN INTERMEDIATE", timeout=10)
         except Exception as e:
-            console.print(f"[red][FAIL][/red] Connection failed: {e}")
+            console.print(f"[red][FAIL][/red] Connection failed: {escape(str(e))}")
             _pause()
             return
 
@@ -2210,7 +2222,7 @@ def _flow_generate_csr(config: Config) -> None:
                 output = ssh.send_command(cmd, timeout=30)
             console.print(output.strip())
     except Exception as e:
-        console.print(f"[red][FAIL][/red] Failed: {e}")
+        console.print(f"[red][FAIL][/red] Failed: {escape(str(e))}")
         _pause()
         return
 
@@ -2398,7 +2410,7 @@ def _flow_tls_settings(config: Config) -> None:
                 ).ask()
                 if ver:
                     out = ssh.send_command(f"TLSVERSION {ver}", timeout=10)
-                    console.print(f"  {out.strip()}")
+                    console.print(f"  {escape(out.strip())}")
 
             elif action == "sslverify":
                 mode = questionary.select(
@@ -2411,7 +2423,7 @@ def _flow_tls_settings(config: Config) -> None:
                 ).ask()
                 if mode:
                     out = ssh.send_command(f"SSLVERIFY {mode}", timeout=10)
-                    console.print(f"  {out.strip()}")
+                    console.print(f"  {escape(out.strip())}")
 
             elif action == "selfreboot":
                 mode = questionary.select(
@@ -2425,10 +2437,10 @@ def _flow_tls_settings(config: Config) -> None:
                     out = ssh.send_command(
                         f"CERTIFICATE SELFEXPIREREBOOT {mode}", timeout=10
                     )
-                    console.print(f"  {out.strip()}")
+                    console.print(f"  {escape(out.strip())}")
 
     except Exception as e:
-        console.print(f"[red][FAIL][/red] Connection failed: {e}")
+        console.print(f"[red][FAIL][/red] Connection failed: {escape(str(e))}")
 
     _pause()
 
@@ -2777,8 +2789,12 @@ def _flow_bulk_deploy_cert(
 
 @dataclass
 class _IPTableEntry:
-    """Parsed IP table row."""
-    cip_id: int
+    """Parsed IP table row.
+
+    ``cip_id`` is kept as the two hex digits the device prints and expects
+    (IP IDs are hexadecimal: 0A is ten, and 10 is sixteen).
+    """
+    cip_id: str
     entry_type: str
     status: str
     dev_id: str
@@ -2787,6 +2803,70 @@ class _IPTableEntry:
     model: str
     description: str
     room_id: str
+
+
+_IPT_ADDRESS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+
+
+def _cip_id(text: str) -> str | None:
+    """``text`` as a two-digit hex IP ID, or None if it is not one."""
+    text = text.strip()
+    if text.lower().startswith("0x"):
+        text = text[2:]
+    if not re.fullmatch(r"[0-9A-Fa-f]{1,2}", text):
+        return None
+    return f"{int(text, 16):02X}"
+
+
+def _ask_cip_id() -> str | None:
+    """Ask for an IP ID.  Returns two hex digits, or None if cancelled/invalid."""
+    answer = questionary.text("IP ID in hex, 03 to FE (e.g. 0A):").ask()
+    if not answer:
+        return None
+    cip_id = _cip_id(answer)
+    if cip_id is None or not 0x03 <= int(cip_id, 16) <= 0xFE:
+        console.print("[red][FAIL][/red] IP ID must be two hex digits between 03 and FE. "
+                      "IDs are hexadecimal: 10 means sixteen.")
+        return None
+    return cip_id
+
+
+def _ask_ipt_address() -> str | None:
+    """Ask for a host name or address that is safe as one command word."""
+    address = questionary.text("Hostname or IP address:").ask()
+    if not address:
+        return None
+    address = address.strip()
+    if not _IPT_ADDRESS_RE.match(address):
+        console.print("[red][FAIL][/red] That is not a host name or IP address.")
+        return None
+    return address
+
+
+def _ask_program(prompt: str = "Program number:", default: str = "1") -> str | None:
+    """Ask for a program slot, 1 to 10."""
+    program = questionary.text(prompt, default=default).ask()
+    if not program:
+        return None
+    program = program.strip()
+    if not program.isdigit() or not 1 <= int(program) <= 10:
+        console.print("[red][FAIL][/red] Program number must be between 1 and 10.")
+        return None
+    return program
+
+
+def _report_reply(resp: str, done: str) -> bool:
+    """Print the outcome of an IP table command.  True if it was accepted."""
+    from .ssh import reply_error
+
+    error = reply_error(resp)
+    if error:
+        console.print(f"[red][FAIL][/red] {escape(error)}")
+        return False
+    console.print(f"[green][OK][/green] {escape(done)}")
+    if resp.strip():
+        console.print(f"  [dim]{escape(resp.strip())}[/dim]")
+    return True
 
 
 def _parse_ipt_output(raw: str) -> list[_IPTableEntry]:
@@ -2821,9 +2901,8 @@ def _parse_ipt_output(raw: str) -> list[_IPTableEntry]:
             parts = [p.strip() for p in stripped.split("|")]
             if len(parts) < 6:
                 continue
-            try:
-                cip_id = int(parts[0])
-            except (ValueError, IndexError):
+            cip_id = _cip_id(parts[0])
+            if cip_id is None:
                 continue
             entries.append(_IPTableEntry(
                 cip_id=cip_id,
@@ -2852,9 +2931,8 @@ def _parse_ipt_output(raw: str) -> list[_IPTableEntry]:
             parts = stripped.split()
             if len(parts) < 6:
                 continue
-            try:
-                cip_id = int(parts[0])
-            except (ValueError, IndexError):
+            cip_id = _cip_id(parts[0])
+            if cip_id is None:
                 continue
             # Rejoin remaining fields after the first 6 as room_id
             # Format: CIP_ID Type Status DevID Port Address [RoomID...]
@@ -2898,16 +2976,16 @@ def _display_ip_table(entries: list[_IPTableEntry], title: str = "IP Table") -> 
         elif e.status.upper() == "OFFLINE":
             status_str = "[red]OFFLINE[/red]"
         else:
-            status_str = f"[dim]{e.status}[/dim]"
+            status_str = f"[dim]{escape(e.status)}[/dim]"
 
         table.add_row(
-            str(e.cip_id),
-            e.entry_type,
+            e.cip_id,
+            escape(e.entry_type),
             status_str,
-            e.address,
-            e.port,
-            e.model or "[dim]—[/dim]",
-            e.description or "[dim]—[/dim]",
+            escape(e.address),
+            escape(e.port),
+            escape(e.model) or "[dim]—[/dim]",
+            escape(e.description) or "[dim]—[/dim]",
         )
 
     console.print()
@@ -2928,27 +3006,23 @@ def _ip_table_view(ssh: "_ConsoleConn") -> None:
 
 def _ip_table_add_master(ssh: "_ConsoleConn") -> None:
     """Add a master entry to the IP table."""
-    cip_id = questionary.text("CIP ID (e.g. 3):").ask()
+    cip_id = _ask_cip_id()
     if not cip_id:
         return
-    try:
-        int(cip_id)
-    except ValueError:
-        console.print("[red][FAIL][/red] CIP ID must be a number.")
-        return
-
-    address = questionary.text("Hostname or IP address:").ask()
+    address = _ask_ipt_address()
     if not address:
         return
 
     resp = ssh.send_command(f"ADDM {cip_id} {address}", timeout=10)
-    if "set" in resp.lower():
-        console.print(f"[green][OK][/green] Master entry added: ID {cip_id} → {address}")
-    else:
-        console.print(f"[yellow][WARN][/yellow] Response: {resp.strip()}")
+    _report_reply(resp, f"Master entry added: ID {cip_id} → {address}")
 
     # Show updated table
     _ip_table_view(ssh)
+
+
+def _entry_address(entry: _IPTableEntry) -> str:
+    """The host part of an entry's address field, which may be "name(ip)"."""
+    return entry.address.split("(")[0].strip()
 
 
 def _ip_table_remove_master(ssh: "_ConsoleConn") -> None:
@@ -2975,38 +3049,31 @@ def _ip_table_remove_master(ssh: "_ConsoleConn") -> None:
         return
 
     for entry in selected:
-        # Extract hostname/IP — address field may be "hostname(ip)"
-        addr = entry.address.split("(")[0].strip() if "(" in entry.address else entry.address
+        addr = _entry_address(entry)
+        if not _IPT_ADDRESS_RE.match(addr):
+            console.print(f"[red][FAIL][/red] ID {entry.cip_id}: cannot read the "
+                          f"address '{escape(entry.address)}' — not removed.")
+            continue
         resp = ssh.send_command(f"REMM {entry.cip_id} {addr}", timeout=10)
-        if "set" in resp.lower():
-            console.print(f"[green][OK][/green] Removed: ID {entry.cip_id} — {addr}")
-        else:
-            console.print(f"[yellow][WARN][/yellow] ID {entry.cip_id}: {resp.strip()}")
+        _report_reply(resp, f"Removed: ID {entry.cip_id} — {addr}")
 
     _ip_table_view(ssh)
 
 
 def _ip_table_add_peer(ssh: "_ConsoleConn") -> None:
     """Add a peer entry to the IP table."""
-    cip_id = questionary.text("CIP ID (e.g. 3):").ask()
+    cip_id = _ask_cip_id()
     if not cip_id:
         return
-    try:
-        int(cip_id)
-    except ValueError:
-        console.print("[red][FAIL][/red] CIP ID must be a number.")
-        return
-
-    address = questionary.text("Hostname or IP address:").ask()
+    address = _ask_ipt_address()
     if not address:
         return
-
-    program = questionary.text("Program number:", default="1").ask()
+    program = _ask_program()
     if not program:
         return
 
     resp = ssh.send_command(f"ADDPEER {cip_id} {address} -P:{program}", timeout=10)
-    console.print(f"[cyan][INFO][/cyan] {resp.strip()}")
+    _report_reply(resp, f"Peer entry added: ID {cip_id} → {address} (program {program})")
 
     _ip_table_view(ssh)
 
@@ -3034,39 +3101,41 @@ def _ip_table_remove_peer(ssh: "_ConsoleConn") -> None:
     if not selected:
         return
 
-    program = questionary.text("Program number:", default="1").ask()
+    program = _ask_program()
     if not program:
         return
 
     for entry in selected:
-        addr = entry.address.split("(")[0].strip() if "(" in entry.address else entry.address
+        addr = _entry_address(entry)
+        if not _IPT_ADDRESS_RE.match(addr):
+            console.print(f"[red][FAIL][/red] ID {entry.cip_id}: cannot read the "
+                          f"address '{escape(entry.address)}' — not removed.")
+            continue
         resp = ssh.send_command(f"REMPEER {entry.cip_id} {addr} -P:{program}", timeout=10)
-        console.print(f"[cyan][INFO][/cyan] ID {entry.cip_id}: {resp.strip()}")
+        _report_reply(resp, f"Removed: ID {entry.cip_id} — {addr}")
 
     _ip_table_view(ssh)
 
 
 def _ip_table_clear(ssh: "_ConsoleConn") -> None:
-    """Clear the IP table."""
-    program = questionary.text(
-        "Program number to clear (leave blank for all):",
-        default="",
-    ).ask()
-    if program is None:
+    """Clear the IP table for one program.
+
+    The device requires a program with ``-C``; there is no "all programs"
+    form, so one is always asked for.
+    """
+    program = _ask_program("Program number whose IP table to clear:")
+    if not program:
         return
 
-    label = f"program {program}" if program else "all programs"
     confirm = questionary.confirm(
-        f"Clear ALL IP table entries for {label}?", default=False,
+        f"Clear ALL IP table entries for program {program}? The program loses "
+        "contact with every device in its table.", default=False,
     ).ask()
     if not confirm:
         return
 
-    cmd = f"IPTABLE -C -P:{program}" if program else "IPTABLE -C"
-    resp = ssh.send_command(cmd, timeout=10)
-    if resp.strip():
-        console.print(f"[cyan][INFO][/cyan] {resp.strip()}")
-    console.print(f"[green][OK][/green] IP table cleared ({label}).")
+    resp = ssh.send_command(f"IPTABLE -C -P:{program}", timeout=10)
+    _report_reply(resp, f"IP table cleared for program {program}.")
     _ip_table_view(ssh)
 
 
@@ -3117,7 +3186,7 @@ def _flow_ip_table(config: Config, host: str | None = None,
             conn = CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth)
             conn.connect()
     except Exception as e:
-        console.print(f"[red][FAIL][/red] Connection failed: {e}")
+        console.print(f"[red][FAIL][/red] Connection failed: {escape(str(e))}")
         _pause()
         return config
 
@@ -3156,7 +3225,7 @@ def _flow_ip_table(config: Config, host: str | None = None,
                 elif choice == "clear":
                     _ip_table_clear(conn)
             except Exception as e:
-                console.print(f"[red][FAIL][/red] {e}")
+                console.print(f"[red][FAIL][/red] {escape(str(e))}")
 
             _pause()
     finally:
@@ -3293,7 +3362,7 @@ def _activate_new_account(host: str, username: str, password: str) -> None:
             timeout=CONNECT_TIMEOUT, look_for_keys=False, allow_agent=False,
         )
     except Exception as exc:
-        console.print(f"[yellow][WARN][/yellow] Could not activate: {exc}")
+        console.print(f"[yellow][WARN][/yellow] Could not activate: {escape(str(exc))}")
         return
 
     try:
@@ -3319,7 +3388,7 @@ def _activate_new_account(host: str, username: str, password: str) -> None:
 
         channel.close()
     except Exception as exc:
-        console.print(f"[yellow][WARN][/yellow] Activation issue: {exc}")
+        console.print(f"[yellow][WARN][/yellow] Activation issue: {escape(str(exc))}")
     finally:
         client.close()
 
@@ -3340,7 +3409,7 @@ def _account_create_user(ssh: "CrestronSSH") -> None:
 
     resp = ssh.send_command(f"ADDUSER -N:{username} -P:{password}", timeout=10)
     if "error" in resp.lower():
-        console.print(f"[red][FAIL][/red] {resp.strip()}")
+        console.print(f"[red][FAIL][/red] {escape(resp.strip())}")
         return
     console.print(f"[green][OK][/green] User '{username}' created.")
 
@@ -3363,7 +3432,7 @@ def _account_create_user(ssh: "CrestronSSH") -> None:
             f"ADDUSERTOGROUP -N:{username} -G:{group}", timeout=10,
         )
         if "error" in resp.lower():
-            console.print(f"[yellow][WARN][/yellow] Group assignment: {resp.strip()}")
+            console.print(f"[yellow][WARN][/yellow] Group assignment: {escape(resp.strip())}")
         else:
             console.print(f"[green][OK][/green] Added to '{group}' group.")
 
@@ -3394,7 +3463,7 @@ def _account_delete_user(ssh: "CrestronSSH") -> None:
 
     resp = ssh.send_command(f"DELETEUSER {username} /Y", timeout=10)
     if "error" in resp.lower():
-        console.print(f"[red][FAIL][/red] {resp.strip()}")
+        console.print(f"[red][FAIL][/red] {escape(resp.strip())}")
     else:
         console.print(f"[green][OK][/green] User '{username}' deleted.")
 
@@ -3446,7 +3515,7 @@ def _account_change_level(ssh: "CrestronSSH") -> None:
                 f"REMOVEUSERFROMGROUP -N:{selected.username} -G:{group}", timeout=10,
             )
             if "error" in resp.lower():
-                console.print(f"[yellow][WARN][/yellow] Remove from {group}: {resp.strip()}")
+                console.print(f"[yellow][WARN][/yellow] Remove from {group}: {escape(resp.strip())}")
 
     # Add to new group
     new_group = _LEVEL_TO_GROUP.get(new_level, new_level)
@@ -3454,7 +3523,7 @@ def _account_change_level(ssh: "CrestronSSH") -> None:
         f"ADDUSERTOGROUP -N:{selected.username} -G:{new_group}", timeout=10,
     )
     if "error" in resp.lower():
-        console.print(f"[red][FAIL][/red] {resp.strip()}")
+        console.print(f"[red][FAIL][/red] {escape(resp.strip())}")
     else:
         console.print(f"[green][OK][/green] '{selected.username}' is now {new_level}.")
 
@@ -3484,7 +3553,7 @@ def _account_reset_password(ssh: "CrestronSSH") -> None:
         f"RESETPASSWORD -N:{username} -P:{password}", timeout=10,
     )
     if "error" in resp.lower():
-        console.print(f"[red][FAIL][/red] {resp.strip()}")
+        console.print(f"[red][FAIL][/red] {escape(resp.strip())}")
     else:
         console.print(f"[green][OK][/green] Password reset for '{username}'.")
 
@@ -3511,7 +3580,7 @@ def _account_manage_pubkey(ssh: "CrestronSSH", config: Config,
         existing = ssh.send_command(f"LISTPUBKEYFROMUSER -N:{username}", timeout=10)
         if existing.strip() and "error" not in existing.lower():
             console.print(f"\n[cyan][INFO][/cyan] Existing keys for '{username}':")
-            console.print(f"  {existing.strip()}\n")
+            console.print(f"  {escape(existing.strip())}\n")
     except Exception:
         pass
 
@@ -3543,7 +3612,7 @@ def _account_manage_pubkey(ssh: "CrestronSSH", config: Config,
         f"ADDPUBKEYTOUSER -N:{username} -K:{key_path.name}", timeout=10,
     )
     if "error" in resp.lower():
-        console.print(f"[red][FAIL][/red] {resp.strip()}")
+        console.print(f"[red][FAIL][/red] {escape(resp.strip())}")
     else:
         console.print(f"[green][OK][/green] Public key registered for '{username}'.")
 
@@ -3627,7 +3696,7 @@ def _flow_account_mgmt(config: Config, host: str | None = None,
         ssh = CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth)
         ssh.connect()
     except Exception as e:
-        console.print(f"[red][FAIL][/red] Connection failed: {e}")
+        console.print(f"[red][FAIL][/red] Connection failed: {escape(str(e))}")
         _pause()
         return config
 
@@ -3669,7 +3738,7 @@ def _flow_account_mgmt(config: Config, host: str | None = None,
                 elif choice == "locked":
                     _account_locked_users(ssh)
             except Exception as e:
-                console.print(f"[red][FAIL][/red] {e}")
+                console.print(f"[red][FAIL][/red] {escape(str(e))}")
 
             _pause()
     finally:
@@ -4045,7 +4114,7 @@ def _edit_profile(config: Config) -> Config:
         console.print(f"[bold]Current extra commands ({len(profile.extra_commands)}):[/bold]")
         for ec in profile.extra_commands:
             label = f" ({ec.label})" if ec.label else ""
-            console.print(f"  • {ec.command}{label}")
+            console.print(f"  • {escape(ec.command)}{escape(label)}")
 
         clear_cmds = questionary.confirm(
             "Clear existing extra commands?", default=False,
