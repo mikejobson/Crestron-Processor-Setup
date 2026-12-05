@@ -192,7 +192,8 @@ def batch_flow(monkeypatch):
 
     def fake_run(action, devices, creds, profiles, config):
         ran.append({"action": action, "hosts": [d.ip for d in devices],
-                    "creds": creds, "profiles": profiles})
+                    "creds": creds, "profiles": profiles,
+                    "install_firmware": config.install_firmware})
         return []
 
     monkeypatch.setattr(cli, "_run_parallel_batch", fake_run)
@@ -224,22 +225,22 @@ CSV = ("hostname,username,password\n"
 
 
 def test_row_credentials_are_never_mixed_with_the_shared_ones(tmp_path, batch_flow):
-    ran = batch_flow(write(tmp_path, "b.csv", CSV), ["dry_run"])
+    ran = batch_flow(write(tmp_path, "b.csv", CSV), ["dry_run", False])
     assert ran[0]["creds"] == [("alice", "AlicePw"), ("shared", "SharedPw")]
 
 
 def test_a_dry_run_needs_no_confirmation(tmp_path, batch_flow):
-    ran = batch_flow(write(tmp_path, "b.csv", CSV), ["dry_run"])
+    ran = batch_flow(write(tmp_path, "b.csv", CSV), ["dry_run", False])
     assert ran[0]["action"] == "dry_run"
 
 
 def test_provisioning_runs_only_after_confirmation(tmp_path, batch_flow):
-    ran = batch_flow(write(tmp_path, "b.csv", CSV), ["provision", True])
+    ran = batch_flow(write(tmp_path, "b.csv", CSV), ["provision", False, True])
     assert ran[0]["action"] == "provision"
 
 
 def test_declining_the_confirmation_runs_nothing(tmp_path, batch_flow):
-    assert batch_flow(write(tmp_path, "b.csv", CSV), ["provision", False]) == []
+    assert batch_flow(write(tmp_path, "b.csv", CSV), ["provision", False, False]) == []
 
 
 def test_an_invalid_file_runs_nothing(tmp_path, batch_flow):
@@ -252,7 +253,7 @@ def test_rows_without_a_profile_use_the_shared_selection(tmp_path, batch_flow):
     config.profiles["panels"] = Profile()
     config.profiles["racks"] = Profile()
     path = write(tmp_path, "b.csv", "hostname,profile\n10.0.0.10,panels\n10.0.0.11,\n")
-    ran = batch_flow(path, ["dry_run", "racks"], config=config)
+    ran = batch_flow(path, ["dry_run", "racks", False], config=config)
     assert ran[0]["profiles"] == ["panels", "racks"]
 
 
@@ -283,3 +284,20 @@ def test_one_devices_crash_is_recorded_not_raised(monkeypatch):
     assert not bad.success
     assert "fail" in bad.tracker.statuses
     assert "boom" in " ".join(bad.tracker.details)
+
+
+def test_firmware_is_left_alone_unless_asked_for(tmp_path, batch_flow):
+    ran = batch_flow(write(tmp_path, "b.csv", CSV), ["provision", False, True])
+    assert ran[0]["install_firmware"] is False
+
+
+def test_the_firmware_answer_reaches_the_run_but_not_the_saved_config(tmp_path, batch_flow):
+    config = Config()
+    ran = batch_flow(write(tmp_path, "b.csv", CSV), ["provision", True, True],
+                     config=config)
+    assert ran[0]["install_firmware"] is True
+    assert config.install_firmware is False
+
+
+def test_cancelling_the_firmware_question_runs_nothing(tmp_path, batch_flow):
+    assert batch_flow(write(tmp_path, "b.csv", CSV), ["provision", None]) == []

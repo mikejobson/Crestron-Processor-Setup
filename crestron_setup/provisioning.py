@@ -25,12 +25,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
-from .firmware import (
-    _parse_puf_metadata,
-    download_firmware_quiet,
-    find_local_firmware,
-    version_compare,
-)
+from .firmware import plan_firmware
 from .models import CommonSettings, Config, Device, resolve_profile, ResolvedProfile
 from .ssh import (
     CommandError,
@@ -252,14 +247,17 @@ def provision_device(
     password: str,
     config: Config,
     console: Console,
-    skip_firmware: bool = False,
+    skip_firmware: bool | None = None,
     skip_reboot: bool = False,
     headless: bool = False,
     tracker: _StepTracker | None = None,
     dry_run: bool = False,
     profile_name: str | None = None,
 ) -> bool | tuple[bool, _StepTracker, dict[str, str]]:
-    """Run all 5 provisioning phases against a single device.
+    """Run all provisioning phases against a single device.
+
+    Firmware is opt-in: with ``skip_firmware`` left as None the firmware
+    phase runs only when ``config.install_firmware`` is on.
 
     When dry_run=True, connects read-only to show what would change.
     When headless=True, returns (success, tracker, results) without displaying.
@@ -275,6 +273,8 @@ def provision_device(
         results["profile"] = profile_name
 
     resolved = resolve_profile(profile_name, config)
+    if skip_firmware is None:
+        skip_firmware = not config.install_firmware
 
     if headless:
         success = _run_provisioning(
@@ -651,73 +651,29 @@ def _run_provisioning_inner(
 
         # ── Phase 6: Firmware Upload ───────────────────────────────────
         if skip_firmware:
-            tracker.skip(5)
+            tracker.skip(5, FIRMWARE_NOT_REQUESTED)
             live.update(tracker)
         else:
             tracker.start(5, "Checking firmware…")
             live.update(tracker)
 
-            if not model_name:
-                tracker.skip(5, "No model detected")
+            plan = plan_firmware(model_name, current_puf_version, config)
+            if plan.action == "skip":
+                tracker.skip(5, plan.detail)
+            elif plan.action == "current":
+                tracker.ok(5, plan.detail)
             else:
-                dl_msg = "No firmware file found"
-                fw_path, fw_version = find_local_firmware(model_name, config)
-                if not fw_path:
-                    # Try downloading from configured URL
-                    tracker.details[5] = "Downloading firmware…"
-                    live.update(tracker)
-                    fw_path, dl_msg = download_firmware_quiet(model_name, config)
-                    if fw_path:
-                        fw_version, _ = _parse_puf_metadata(fw_path)
-                if not fw_path:
-                    tracker.skip(5, dl_msg)
-                elif current_puf_version and fw_version:
-                    cmp = version_compare(fw_version, current_puf_version)
-                    if cmp == 0:
-                        tracker.ok(5, f"Already at v{fw_version}")
-                    elif cmp < 0:
-                        tracker.ok(
-                            5,
-                            f"Local v{fw_version} older than v{current_puf_version}",
-                        )
-                    else:
-                        tracker.details[5] = f"Uploading {fw_path.name}…"
-                        live.update(tracker)
-                        if sftp_upload(
-                            host, username, password, str(fw_path), "/firmware",
-                            use_key_auth=config.ssh_key_auth,
-                        ):
-                            tracker.details[5] = "Installing firmware…"
-                            live.update(tracker)
-                            try:
-                                with _quiet_ssh():
-                                    with CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth) as ssh:
-                                        ssh.send_command("PUF", timeout=60)
-                            except Exception:
-                                pass  # PUF triggers reboot, connection drops
-                            tracker.ok(5, f"Uploaded v{fw_version} — installing (device will reboot)")
-                            results["firmware"] = fw_version
-                        else:
-                            tracker.fail(5, "Upload failed")
+                tracker.details[5] = f"Uploading {plan.path.name}…"  # type: ignore[union-attr]
+                live.update(tracker)
+                with _quiet_ssh():
+                    installed, detail = install_firmware(
+                        host, username, password, plan.path,  # type: ignore[arg-type]
+                        use_key_auth=config.ssh_key_auth)
+                if installed:
+                    tracker.ok(5, f"{plan.detail} — {detail}")
+                    results["firmware"] = plan.version
                 else:
-                    tracker.details[5] = f"Uploading {fw_path.name}…"
-                    live.update(tracker)
-                    if sftp_upload(
-                        host, username, password, str(fw_path), "/firmware",
-                        use_key_auth=config.ssh_key_auth,
-                    ):
-                        tracker.details[5] = "Installing firmware…"
-                        live.update(tracker)
-                        try:
-                            with _quiet_ssh():
-                                with CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth) as ssh:
-                                    ssh.send_command("PUF", timeout=60)
-                        except Exception:
-                            pass  # PUF triggers reboot, connection drops
-                        tracker.ok(5, f"Uploaded {fw_path.name} — installing (device will reboot)")
-                        results["firmware"] = fw_version or fw_path.name
-                    else:
-                        tracker.fail(5, "Upload failed")
+                    tracker.fail(5, detail)
             live.update(tracker)
 
         # Brief pause so user sees the completed tracker
@@ -946,53 +902,23 @@ def _run_dry_run_inner(
 
         # ── Phase 6: Firmware ──────────────────────────────────────────
         if skip_firmware:
-            tracker.skip(5)
+            tracker.skip(5, FIRMWARE_NOT_REQUESTED)
         else:
             tracker.start(5, "Checking firmware…")
             live.update(tracker)
 
-            fw_model = model_name or device.model
-            if not fw_model:
-                tracker.skip(5, "No model detected")
+            # Nothing is downloaded on a dry run.
+            plan = plan_firmware(model_name or device.model, current_puf_version,
+                                 config, download=False)
+            if plan.action == "skip":
+                tracker.skip(5, plan.detail)
+            elif plan.action == "current":
+                tracker.ok(5, plan.detail)
             else:
-                dl_msg = "No firmware available"
-                fw_path, fw_version = find_local_firmware(fw_model, config)
-                if not fw_path:
-                    tracker.details[5] = "Checking download URL…"
-                    live.update(tracker)
-                    fw_path, dl_msg = download_firmware_quiet(fw_model, config)
-                    if fw_path:
-                        fw_version, _ = _parse_puf_metadata(fw_path)
-                if not fw_path:
-                    tracker.skip(5, dl_msg)
-                elif current_puf_version and fw_version:
-                    cmp = version_compare(fw_version, current_puf_version)
-                    if cmp == 0:
-                        tracker.ok(5, f"Already at v{fw_version}")
-                    elif cmp < 0:
-                        tracker.ok(
-                            5,
-                            f"Local v{fw_version} older than v{current_puf_version}",
-                        )
-                    else:
-                        tracker.ok(
-                            5,
-                            f"Would upload v{fw_version} "
-                            f"(current: v{current_puf_version})",
-                        )
-                        planned_uploads.append(
-                            f"{fw_path.name} → /firmware/{fw_path.name}"
-                        )
-                        planned_commands.append("PUF")
-                else:
-                    tracker.ok(
-                        5,
-                        f"Would upload {fw_path.name} (cannot compare versions)",
-                    )
-                    planned_uploads.append(
-                        f"{fw_path.name} → /firmware/{fw_path.name}"
-                    )
-                    planned_commands.append("PUF")
+                name = plan.path.name if plan.path else f"v{plan.version} (to download)"
+                tracker.ok(5, f"Would install {plan.detail}")
+                planned_uploads.append(f"{name} → /firmware/")
+                planned_commands.append("PUF")
         live.update(tracker)
 
         time.sleep(1)
@@ -1533,6 +1459,33 @@ def _show_restore_results(
         console.print(f"[green][OK][/green] {host} has been restored to factory defaults.")
         console.print("[dim]The device is now in first-boot mode.[/dim]")
     console.print()
+
+
+FIRMWARE_NOT_REQUESTED = "Not requested — firmware left alone"
+
+
+def install_firmware(host: str, username: str, password: str, package: Path,
+                     use_key_auth: bool = False) -> tuple[bool, str]:
+    """Send a firmware package to a device and start the install.
+
+    Returns (started, detail).  The upload must succeed; after it the device
+    is told to install and normally drops the session as it restarts, which
+    is not an error.  An explicit error reply is reported.
+    """
+    if not sftp_upload(host, username, password, str(package), "/firmware",
+                       use_key_auth=use_key_auth):
+        return False, "Upload failed — firmware not installed"
+    try:
+        with CrestronSSH(host, username, password, use_key_auth=use_key_auth) as ssh:
+            reply = ssh.send_command("PUF", timeout=60)
+    except (PromptTimeout, ConnectionLost):
+        return True, "installing (device will restart)"
+    except Exception as exc:
+        return True, f"uploaded, but could not confirm the install started: {exc}"
+    error = reply_error(reply)
+    if error:
+        return False, f"Uploaded, but the device refused to install it: {error}"
+    return True, "installing (device will restart)"
 
 
 def _login_state(host: str, username: str, password: str,

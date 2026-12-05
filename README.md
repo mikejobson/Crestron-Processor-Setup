@@ -8,7 +8,7 @@ Cross-platform interactive console for Crestron processor provisioning. Discover
 - **Interactive Console** — Arrow-key menus, checkbox device selection, animated progress tracking
 - **Cross-Platform** — Python + paramiko (works on macOS, Linux, and Windows — no `expect` dependency)
 - **Firmware Management** — Download firmware from configurable URLs and upload to processors
-- **Firmware Audit** — Scan discovered devices, compare firmware versions, report which need updates (read-only)
+- **Firmware Audit** — Scan discovered devices, compare firmware versions and report which need updates. The scan changes nothing; pushing firmware afterwards is a separate, confirmed step and is only offered for devices whose version was read over a working login
 - **Batch Provisioning** — Import device lists from CSV or YAML files for bulk provisioning with per-device credentials and profiles
 - **Bulk Common Settings** — Push DNS, NTP, timezone, ports, lockout policy and FIPS to many devices at once, without confirming per-device IP settings
 - **Certificate Management** — Generate CSRs, install CA-signed certs, configure TLS settings, and bulk-deploy wildcard certs
@@ -21,7 +21,7 @@ Cross-platform interactive console for Crestron processor provisioning. Discover
   3. **Configuration** — Timezone, NTP, web ports, login lockout policy, FIPS mode
   4. **Network Configuration** — DHCP or static IP with subnet, gateway, and DNS
   5. **Reboot** — Sends `REBOOT` and polls until back online
-  6. **Firmware Upload** — Version comparison; uploads `.puf` to `/firmware/` only if newer
+  6. **Firmware Upload** — Off unless you answer Yes to "Also install newer firmware?" (default from `install_firmware`). Uploads `.puf` to `/firmware/` only when the installed version could be read and the package is strictly newer
 
 ## Installation
 
@@ -104,6 +104,7 @@ Copy `config.example.yaml` to get started. Key settings:
 | `secure_web_port`  | `8443`                   | Secure web server port                                                   |
 | `firmware_urls`    | _(empty)_                | Per-model firmware download URLs                                         |
 | `firmware_server`  | _(empty)_                | Firmware server API base URL (see below)                                 |
+| `install_firmware` | `false`                  | Default answer to "Also install newer firmware?" when provisioning       |
 | `dns_servers`      | _(empty)_                | DNS servers offered as the default in the bulk settings push             |
 | `default_username` | _(empty)_                | Pre-filled username for SSH connection prompts                           |
 | `ssh_key_auth`     | `true`                   | Try SSH key auth (agent + key files) before prompting for password       |
@@ -170,6 +171,8 @@ If you have a firmware server that exposes a JSON metadata API, set `firmware_se
 ```
 
 This enables version comparison without downloading the full firmware file, and verifies the SHA256 hash after download. The server is checked before falling back to per-model `firmware_urls`.
+
+Downloads are written to a temporary file and only moved into the cache once they are complete, match the hash (when the server gives one) and open as a firmware package. A download that is cut short, or a sign-in page served in place of the file, is discarded. A package that names the models it is for is never sent to a different model.
 
 ### Batch Provisioning
 

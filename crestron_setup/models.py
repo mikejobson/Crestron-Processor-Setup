@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
 from typing import Any
 
@@ -196,36 +196,9 @@ def resolve_profile(profile_name: str | None, config: Config) -> ResolvedProfile
         elif val is not None:
             overrides[fld] = val
 
-    # Create a new Config with overrides applied
-    effective = Config(
-        timezone=overrides.get("timezone", config.timezone),
-        ntp_server=overrides.get("ntp_server", config.ntp_server),
-        pubkey_file=overrides.get("pubkey_file", config.pubkey_file),
-        firmware_dir=config.firmware_dir,
-        web_port=overrides.get("web_port", config.web_port),
-        secure_web_port=overrides.get("secure_web_port", config.secure_web_port),
-        user_login_attempts=overrides.get(
-            "user_login_attempts", config.user_login_attempts
-        ),
-        user_lockout_time=overrides.get(
-            "user_lockout_time", config.user_lockout_time
-        ),
-        login_attempts=overrides.get("login_attempts", config.login_attempts),
-        lockout_time=overrides.get("lockout_time", config.lockout_time),
-        fips_mode=overrides.get("fips_mode", config.fips_mode),
-        last_program_file=config.last_program_file,
-        last_project_file=config.last_project_file,
-        firmware_urls=config.firmware_urls,
-        firmware_server=config.firmware_server,
-        dns_servers=config.dns_servers,
-        discovery_timeout=config.discovery_timeout,
-        discovery_broadcast_count=config.discovery_broadcast_count,
-        discovery_probe_timeout=config.discovery_probe_timeout,
-        discovery_probe_workers=config.discovery_probe_workers,
-        profiles=config.profiles,
-        csr_defaults=config.csr_defaults,
-        certificates=config.certificates,
-    )
+    # A copy of the config with the overrides applied.  Everything the
+    # profile does not name is carried over as it is.
+    effective = replace(config, **overrides)
 
     return ResolvedProfile(
         name=profile_name,
@@ -275,6 +248,9 @@ class Config:
     last_project_file: str = ""
     firmware_urls: dict[str, FirmwareSource] = field(default_factory=dict)
     firmware_server: str = ""
+    # Provisioning leaves firmware alone unless this is on (or the operator
+    # says yes when asked).  Installing firmware restarts the device again.
+    install_firmware: bool = False
     dns_servers: list[str] = field(default_factory=list)
     discovery_timeout: int = 5
     discovery_broadcast_count: int = 3

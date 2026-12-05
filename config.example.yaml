@@ -28,6 +28,12 @@ pubkey_file: "~/.ssh/id_rsa.pub"
 # Local directory to search for .puf firmware files (fallback if no download URL)
 firmware_dir: "~/Downloads"
 
+# Provisioning leaves firmware alone unless you say so. This sets the default
+# answer to "Also install newer firmware?" — the question is still asked on
+# every run. Firmware is only installed when the installed version can be
+# read and the package is strictly newer; the device restarts again for it.
+install_firmware: false
+
 # Web server ports
 web_port: 8080
 secure_web_port: 8443
