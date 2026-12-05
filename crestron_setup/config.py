@@ -469,7 +469,7 @@ def load_config() -> Config:
 def save_config(config: Config) -> Path:
     """Save current config to the platform config directory."""
     path = _config_path()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    make_private_dir(path.parent)
 
     # Build firmware_urls for YAML
     fw_urls: dict = {}
@@ -547,6 +547,41 @@ def save_config(config: Config) -> Path:
     return path
 
 
+def hand_back(path: Path) -> None:
+    """Under sudo, give a file this tool wrote back to the home's owner.
+
+    Discovery is often run with sudo, and on macOS sudo keeps HOME, so the
+    config folder is still the operator's own.  A file left there owned by
+    root and readable only by root would stop the tool starting the next
+    time it is run without sudo.  Does nothing unless the file is inside a
+    home directory that belongs to someone other than the current user.
+    """
+    if os.name != "posix":
+        return
+    try:
+        home = Path.home().resolve()
+        owner = home.stat()
+        if owner.st_uid == os.geteuid():
+            return
+        if home not in path.resolve().parents:
+            return
+        os.chown(path, owner.st_uid, owner.st_gid)
+    except (OSError, RuntimeError):
+        pass
+
+
+def make_private_dir(path: Path) -> None:
+    """Create ``path`` (0700) and hand any folder this made to the home's owner."""
+    missing = []
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        missing.append(probe)
+        probe = probe.parent
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for made in missing:
+        hand_back(made)
+
+
 def _write_private(path: Path, text: str) -> None:
     """Write ``text`` to ``path`` whole, readable only by its owner.
 
@@ -558,6 +593,7 @@ def _write_private(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+        hand_back(Path(tmp))
         os.replace(tmp, path)
     except BaseException:
         try:
