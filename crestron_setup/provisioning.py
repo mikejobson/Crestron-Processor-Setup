@@ -239,6 +239,51 @@ def _resolve_pubkey(pubkey_file: str) -> Path | None:
     return path
 
 
+def configuration_commands(
+    username: str,
+    config: Config,
+    resolved: ResolvedProfile | None = None,
+    pubkey_name: str = "",
+    now: datetime | None = None,
+) -> list[tuple[str, str]]:
+    """The phase-3 settings as (command, description), in the order sent.
+
+    This is the only place the list is built: the dry run prints it and
+    the real run sends it, so what is previewed is what is applied.
+    Settings a profile skips are left out; its extra commands come last.
+    """
+    now = now or datetime.now()
+    skipped = resolved.skipped if resolved else set()
+    commands: list[tuple[str, str]] = []
+    if pubkey_name and "pubkey_file" not in skipped:
+        commands.append((
+            f"ADDPUBKEYTOUSER -N:{username} -K:{pubkey_name}",
+            "Registering public key",
+        ))
+    standard: list[tuple[str, str, str]] = [
+        (f"TIMEZONE {config.timezone}", "Setting timezone", "timezone"),
+        (f"TIMEDATE {now.strftime('%H:%M:%S')} {now.strftime('%m-%d-%Y')}",
+         "Setting date/time", ""),
+        (f"SNTP SERVER:{config.ntp_server}", "Configuring NTP", "ntp_server"),
+        ("SNTP SYNC", "Syncing time", ""),
+        (f"WEBPORT {config.web_port}", "Setting web port", "web_port"),
+        (f"SECUREWEBPORT {config.secure_web_port}", "Setting secure web port", "secure_web_port"),
+        (f"SETUSERLOGINATTEMPTS {config.user_login_attempts}", "Login attempts", "user_login_attempts"),
+        (f"SETUSERLOCKOUTTIME {config.user_lockout_time}", "Lockout time", "user_lockout_time"),
+        (f"SETLOGINATTEMPTS {config.login_attempts}", "Console login attempts", "login_attempts"),
+        (f"SETLOCKOUTTIME {config.lockout_time}", "Console lockout time", "lockout_time"),
+        (f"FIPSMODE {config.fips_mode}", "Setting FIPS mode", "fips_mode"),
+    ]
+    for cmd, desc, field_name in standard:
+        if field_name and field_name in skipped:
+            continue
+        commands.append((cmd, desc))
+    if resolved and resolved.extra_commands:
+        for ec in resolved.extra_commands:
+            commands.append((ec.command, ec.label or ec.command))
+    return commands
+
+
 def _pubkey_label(path: Path) -> str:
     summary = pubkey_summary(path)
     return f"{path.name} ({summary})" if summary else path.name
@@ -571,43 +616,9 @@ def _run_provisioning_inner(
         tracker.start(2, "Connecting…")
         live.update(tracker)
 
-        now = datetime.now()
-        current_time = now.strftime("%H:%M:%S")
-        current_date = now.strftime("%m-%d-%Y")
-
-        commands: list[tuple[str, str]] = []
-        skipped = resolved.skipped if resolved else set()
-        pubkey_basename = pubkey_path.name if pubkey_path else ""
-        if pubkey_basename and "pubkey_file" not in skipped:
-            commands.append((
-                f"ADDPUBKEYTOUSER -N:{username} -K:{pubkey_basename}",
-                "Registering public key",
-            ))
-
-        # Build standard commands, skipping any excluded by the profile
-        _standard_commands: list[tuple[str, str, str]] = [
-            (f"TIMEZONE {config.timezone}", "Setting timezone", "timezone"),
-            (f"TIMEDATE {current_time} {current_date}", "Setting date/time", ""),
-            (f"SNTP SERVER:{config.ntp_server}", "Configuring NTP", "ntp_server"),
-            ("SNTP SYNC", "Syncing time", ""),
-            (f"WEBPORT {config.web_port}", "Setting web port", "web_port"),
-            (f"SECUREWEBPORT {config.secure_web_port}", "Setting secure web port", "secure_web_port"),
-            (f"SETUSERLOGINATTEMPTS {config.user_login_attempts}", "Login attempts", "user_login_attempts"),
-            (f"SETUSERLOCKOUTTIME {config.user_lockout_time}", "Lockout time", "user_lockout_time"),
-            (f"SETLOGINATTEMPTS {config.login_attempts}", "Console login attempts", "login_attempts"),
-            (f"SETLOCKOUTTIME {config.lockout_time}", "Console lockout time", "lockout_time"),
-            (f"FIPSMODE {config.fips_mode}", "Setting FIPS mode", "fips_mode"),
-        ]
-        for cmd, desc, field_name in _standard_commands:
-            if field_name and field_name in skipped:
-                continue
-            commands.append((cmd, desc))
-
-        # Append extra commands from profile
-        if resolved and resolved.extra_commands:
-            for ec in resolved.extra_commands:
-                label = ec.label or ec.command
-                commands.append((ec.command, label))
+        commands = configuration_commands(
+            username, config, resolved,
+            pubkey_name=pubkey_path.name if pubkey_path else "")
 
         rejected: list[str] = []
         warnings: list[str] = []
@@ -828,37 +839,11 @@ def _run_dry_run_inner(
         tracker.start(2, "Reading current config…")
         live.update(tracker)
 
-        now = datetime.now()
-        skipped = resolved.skipped if resolved else set()
-        pubkey_basename = pubkey_path.name if pubkey_path else ""
-        if pubkey_basename and "pubkey_file" not in skipped:
-            planned_commands.append(
-                f"ADDPUBKEYTOUSER -N:{username} -K:{pubkey_basename}"
-            )
-
-        # Build standard commands, respecting profile skips
-        _standard_dry: list[tuple[str, str]] = [
-            (f"TIMEZONE {config.timezone}", "timezone"),
-            (f"TIMEDATE {now.strftime('%H:%M:%S')} {now.strftime('%m-%d-%Y')}", ""),
-            (f"SNTP SERVER:{config.ntp_server}", "ntp_server"),
-            ("SNTP SYNC", ""),
-            (f"WEBPORT {config.web_port}", "web_port"),
-            (f"SECUREWEBPORT {config.secure_web_port}", "secure_web_port"),
-            (f"SETUSERLOGINATTEMPTS {config.user_login_attempts}", "user_login_attempts"),
-            (f"SETUSERLOCKOUTTIME {config.user_lockout_time}", "user_lockout_time"),
-            (f"SETLOGINATTEMPTS {config.login_attempts}", "login_attempts"),
-            (f"SETLOCKOUTTIME {config.lockout_time}", "lockout_time"),
-            (f"FIPSMODE {config.fips_mode}", "fips_mode"),
-        ]
-        for cmd, field_name in _standard_dry:
-            if field_name and field_name in skipped:
-                continue
-            planned_commands.append(cmd)
-
-        # Extra commands from profile
-        if resolved and resolved.extra_commands:
-            for ec in resolved.extra_commands:
-                planned_commands.append(ec.command)
+        # The same list the real run sends — built in one place so the
+        # preview cannot drift from what is applied.
+        planned_commands += [cmd for cmd, _desc in configuration_commands(
+            username, config, resolved,
+            pubkey_name=pubkey_path.name if pubkey_path else "")]
         cmd_count = len(planned_commands)
 
         # Connect read-only to gather current state

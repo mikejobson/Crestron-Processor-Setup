@@ -331,8 +331,45 @@ def _pause() -> None:
     questionary.press_any_key_to_continue("Press any key to continue...").ask()
 
 
-def main() -> None:
-    """Entry point for the Crestron setup console."""
+def build_parser():
+    """The command line: no arguments for the console, or a subcommand."""
+    import argparse
+
+    from .headless import add_plan_parser
+
+    parser = argparse.ArgumentParser(
+        prog="crestron-setup",
+        description=(
+            "Provision Crestron processors. Run with no arguments for the "
+            "interactive console (discovery needs sudo / Administrator)."),
+        epilog="Run 'crestron-setup plan --help' for the non-interactive dry run.",
+    )
+    parser.add_argument("--version", action="version",
+                        version=f"crestron-setup {__version__}")
+    add_plan_parser(parser.add_subparsers(dest="command", metavar="COMMAND"))
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Entry point: the interactive console, or a subcommand."""
+    args = build_parser().parse_args(argv)
+    if args.command == "plan":
+        from .headless import run_plan
+
+        raise SystemExit(run_plan(args))
+
+    # The console draws menus and asks questions; without a terminal every
+    # prompt fails at once and a piped run would look like a clean exit.
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("crestron-setup: the console needs an interactive terminal.\n"
+              "For scripts, use: crestron-setup plan --batch FILE "
+              "(see crestron-setup plan --help)", file=sys.stderr)
+        raise SystemExit(2)
+    _run_console()
+
+
+def _run_console() -> None:
+    """The interactive menu loop."""
     global _update_info, _install_method
     try:
         config = load_config()
