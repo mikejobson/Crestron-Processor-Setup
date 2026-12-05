@@ -7,6 +7,7 @@ import logging
 import os
 import platform
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -26,8 +27,17 @@ from rich.table import Table
 from rich.text import Text
 
 from .firmware import plan_firmware
-from .models import CommonSettings, Config, Device, resolve_profile, ResolvedProfile
+from .models import (
+    CommonSettings,
+    Config,
+    Device,
+    NetworkConfig,
+    ResolvedProfile,
+    resolve_profile,
+    validate_network,
+)
 from .ssh import (
+    CrestronError,
     CommandError,
     ConnectionLost,
     CrestronFirstBoot,
@@ -276,6 +286,24 @@ def provision_device(
     if skip_firmware is None:
         skip_firmware = not config.install_firmware
 
+    # Network settings are checked before the device is contacted at all:
+    # a run must not create an account and change settings only to stop at
+    # an address it could have rejected up front.
+    net_problems = validate_network(device.network) if device.network else []
+    if net_problems:
+        tracker.fail(3, net_problems[0])
+        results["network_problems"] = "\n".join(net_problems)
+        if headless:
+            return False, tracker, results
+        _clear()
+        if dry_run:
+            _show_dry_run_results(console, tracker, results, False, resolved.config,
+                                  resolved=resolved)
+        else:
+            _show_results(console, tracker, results, False, resolved.config,
+                          resolved=resolved)
+        return False
+
     if headless:
         success = _run_provisioning(
             host, device, username, password, resolved.config, console,
@@ -504,77 +532,20 @@ def _run_provisioning_inner(
         if not net:
             tracker.skip(3, "No changes requested")
             live.update(tracker)
-        elif net.mode == "dhcp":
-            tracker.start(3, "Enabling DHCP…")
-            live.update(tracker)
-            try:
-                with CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth) as ssh:
-                    if net.hostname:
-                        _send_checked(ssh, f"HOSTNAME {net.hostname}")
-                    # A new lease can move the device and cut this session.
-                    if _send_expecting_drop(ssh, "DHCP 0 ON /now"):
-                        tracker.details[3] = "Verifying…"
-                        live.update(tracker)
-                        results["ip_config"] = ssh.send_command(
-                            "IPCONFIG /ALL", timeout=20)
-                detail = "DHCP enabled"
-                if net.hostname:
-                    detail += f" — hostname: {net.hostname}"
-                tracker.ok(3, detail)
-            except Exception as e:
-                tracker.fail(3, str(e))
-                live.update(tracker)
-                time.sleep(2)
-                return False
-            live.update(tracker)
         else:
-            tracker.start(3, "Setting static IP…")
+            tracker.start(3, "Checking the new address…" if net.mode == "static"
+                          else "Enabling DHCP…")
             live.update(tracker)
             try:
-                with CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth) as ssh:
-                    # Set IP details first (without /now), then disable DHCP
-                    # last with /now so all changes activate together.
-                    net_cmds = []
-                    if net.hostname:
-                        net_cmds.append((f"HOSTNAME {net.hostname}", f"Hostname → {net.hostname}"))
-                    net_cmds += [
-                        (f"IPADDRESS 0 {net.ip_address}", f"IP → {net.ip_address}"),
-                        (f"IPMASK 0 {net.subnet_mask}", f"Mask → {net.subnet_mask}"),
-                        (f"DEFROUTER 0 {net.gateway}", f"Gateway → {net.gateway}"),
-                    ]
-                    total = len(net_cmds) + len(net.dns_servers) + 1  # +1 for DHCP OFF
-                    for i, (cmd, desc) in enumerate(net_cmds):
-                        tracker.details[3] = f"{desc} ({i + 1}/{total})"
-                        live.update(tracker)
-                        # A rejected address must stop the run here, before
-                        # DHCP is switched off underneath it.
-                        _send_checked(ssh, cmd)
-
-                    for i, dns in enumerate(net.dns_servers):
-                        tracker.details[3] = f"DNS → {dns} ({len(net_cmds) + i + 1}/{total})"
-                        live.update(tracker)
-                        _send_checked(ssh, f"ADDDNS {dns}")
-
-                    # Disable DHCP last — activates all pending static settings.
-                    # The address change normally cuts this session.
-                    tracker.details[3] = f"Disabling DHCP ({total}/{total})"
-                    live.update(tracker)
-                    if _send_expecting_drop(ssh, "DHCP 0 OFF /now"):
-                        tracker.details[3] = "Verifying…"
-                        live.update(tracker)
-                        results["ip_config"] = ssh.send_command(
-                            "IPCONFIG /ALL", timeout=20)
-
-                # After static IP change the host may have moved
-                if net.ip_address:
-                    host = net.ip_address
-
-                tracker.ok(3, f"{net.ip_address}/{net.subnet_mask}")
+                moved_to = _apply_network(
+                    host, username, password, net, config, tracker, live, results)
             except Exception as e:
                 tracker.fail(3, str(e))
                 live.update(tracker)
                 time.sleep(2)
                 return False
+            if moved_to:
+                host = moved_to
             live.update(tracker)
 
         # ── Phase 5: Reboot ────────────────────────────────────────────
@@ -870,26 +841,20 @@ def _run_dry_run_inner(
         net = device.network
         if not net:
             tracker.skip(3, "No changes requested")
-        elif net.mode == "dhcp":
-            if net.hostname:
-                planned_commands.append(f"HOSTNAME {net.hostname}")
-            planned_commands.append("DHCP 0 ON /now")
-            detail = "Would enable DHCP"
-            if net.hostname:
-                detail += f" — hostname: {net.hostname}"
-            tracker.ok(3, detail)
         else:
-            if net.hostname:
-                planned_commands.append(f"HOSTNAME {net.hostname}")
-            planned_commands += [
-                f"IPADDRESS 0 {net.ip_address}",
-                f"IPMASK 0 {net.subnet_mask}",
-                f"DEFROUTER 0 {net.gateway}",
-            ]
-            for dns in net.dns_servers:
-                planned_commands.append(f"ADDDNS {dns}")
-            planned_commands.append("DHCP 0 OFF /now")
-            tracker.ok(3, f"Would set static IP {net.ip_address}/{net.subnet_mask}")
+            planned_commands += [cmd for cmd, _desc in network_commands(net)]
+            if net.mode == "dhcp":
+                detail = "Would enable DHCP"
+                if net.hostname:
+                    detail += f" — hostname: {net.hostname}"
+            else:
+                detail = f"Would set static IP {net.ip_address}/{net.subnet_mask}"
+                if _address_in_use(net.ip_address, host):
+                    detail += " — WARNING: that address already answers a ping"
+                    results["network_warning"] = (
+                        f"{net.ip_address} already answers on the network. "
+                        "Provisioning will refuse to assign it.")
+            tracker.ok(3, detail)
         live.update(tracker)
 
         # ── Phase 5: Reboot ────────────────────────────────────────────
@@ -1463,6 +1428,126 @@ def _show_restore_results(
 
 FIRMWARE_NOT_REQUESTED = "Not requested — firmware left alone"
 
+# How long a device gets to answer on a new static address.
+ADDRESS_CHANGE_TIMEOUT = 90
+
+
+def network_commands(net: NetworkConfig) -> list[tuple[str, str]]:
+    """The commands that apply ``net``, in order, each with a short label.
+
+    Used by the dry run and by the real run, so the two cannot drift.  The
+    DHCP switch comes last and carries ``/now``: every address setting is
+    in place before the one command that activates them.
+    """
+    commands: list[tuple[str, str]] = []
+    if net.hostname:
+        commands.append((f"HOSTNAME {net.hostname}", f"Hostname → {net.hostname}"))
+    if net.mode == "dhcp":
+        commands.append(("DHCP 0 ON /now", "Enabling DHCP"))
+        return commands
+    commands += [
+        (f"IPADDRESS 0 {net.ip_address}", f"IP → {net.ip_address}"),
+        (f"IPMASK 0 {net.subnet_mask}", f"Mask → {net.subnet_mask}"),
+        (f"DEFROUTER 0 {net.gateway}", f"Gateway → {net.gateway}"),
+    ]
+    commands += [(f"ADDDNS {dns}", f"DNS → {dns}") for dns in net.dns_servers]
+    commands.append(("DHCP 0 OFF /now", "Disabling DHCP"))
+    return commands
+
+
+def _resolves_to(host: str) -> str:
+    """The IPv4 address ``host`` names, or '' if that cannot be told."""
+    try:
+        return socket.gethostbyname(host)
+    except (OSError, UnicodeError):
+        return ""
+
+
+def _address_in_use(address: str, current_host: str) -> bool:
+    """True if ``address`` answers a ping and is not the device itself."""
+    if address in (current_host, _resolves_to(current_host)):
+        return False
+    return _ping(address)
+
+
+def _apply_network(host: str, username: str, password: str, net: NetworkConfig,
+                   config: Config, tracker: _StepTracker, live: Live | _NullLive,
+                   results: dict[str, str]) -> str:
+    """Phase 4: apply ``net`` and confirm the device is where it should be.
+
+    Returns the address to use from here on ('' if it has not changed).
+    Raises on anything that leaves the outcome in doubt; the caller fails
+    the phase with the message.
+    """
+    static = net.mode == "static"
+    if static and _address_in_use(net.ip_address, host):
+        raise CrestronError(
+            f"{net.ip_address} already answers on the network — not assigned, "
+            "nothing was changed")
+
+    commands = network_commands(net)
+    activate, _label = commands[-1]
+    with CrestronSSH(host, username, password,
+                     use_key_auth=config.ssh_key_auth) as ssh:
+        for i, (cmd, desc) in enumerate(commands[:-1]):
+            tracker.details[3] = f"{desc} ({i + 1}/{len(commands)})"
+            live.update(tracker)
+            # A rejected setting must stop the run here, before the
+            # addressing mode is switched underneath it.
+            _send_checked(ssh, cmd)
+
+        tracker.details[3] = f"{_label} ({len(commands)}/{len(commands)})"
+        live.update(tracker)
+        # The address change normally cuts this session.
+        if _send_expecting_drop(ssh, activate):
+            tracker.details[3] = "Verifying…"
+            live.update(tracker)
+            results["ip_config"] = ssh.send_command("IPCONFIG /ALL", timeout=20)
+
+    if not static:
+        detail = "DHCP enabled"
+        if net.hostname:
+            detail += f" — hostname: {net.hostname}"
+        if "ip_config" not in results:
+            detail += " (session ended; the lease may have moved the device)"
+        tracker.ok(3, detail)
+        return ""
+
+    # A static address is only "set" once the device answers on it.
+    tracker.details[3] = f"Waiting for {net.ip_address} to answer…"
+    live.update(tracker)
+    state = _await_login(net.ip_address, username, password,
+                         use_key_auth=config.ssh_key_auth,
+                         timeout=ADDRESS_CHANGE_TIMEOUT)
+    if state == LOGIN_REFUSED:
+        raise CrestronError(
+            f"Something answers at {net.ip_address} but refused the login — "
+            "is the address already taken by another device?")
+    if state != LOGIN_OK:
+        raise CrestronError(
+            f"Settings were sent, but nothing answered at {net.ip_address} "
+            f"within {ADDRESS_CHANGE_TIMEOUT}s. If that address is not "
+            f"reachable from this computer, finish from one that can reach it; "
+            f"the device was last seen at {host}")
+    tracker.ok(3, f"{net.ip_address}/{net.subnet_mask} — answering")
+    return net.ip_address
+
+
+def _await_login(host: str, username: str, password: str,
+                 use_key_auth: bool = False, timeout: float = 60,
+                 interval: float = 3) -> str:
+    """Poll until ``host`` accepts the login, refuses it, or time runs out.
+
+    Stops at the first refusal: only "no answer" is worth asking again.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        with _quiet_ssh():
+            state = _login_state(host, username, password, use_key_auth=use_key_auth)
+        if state != LOGIN_UNREACHABLE or time.monotonic() >= deadline:
+            return state
+        time.sleep(interval)
+
 
 def install_firmware(host: str, username: str, password: str, package: Path,
                      use_key_auth: bool = False) -> tuple[bool, str]:
@@ -1596,6 +1681,9 @@ def _establish_account(host: str, device: Device, username: str,
 
 def _ping(host: str) -> bool:
     """Ping a host once. Cross-platform."""
+    # A name that begins with "-" would be read by ping as an option.
+    if not host or host.startswith("-"):
+        return False
     param = "-n" if platform.system() == "Windows" else "-c"
     timeout_param = "-w" if platform.system() == "Windows" else "-W"
     try:

@@ -73,6 +73,7 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 - **Failed logins lock accounts out.** Use `ssh.probe_login()` (or `provisioning._login_state()`), which tells `LOGIN_REFUSED` from `LOGIN_UNREACHABLE`. A refused login is tried once and never polled; only an unreachable device may be retried. `_connect_client()` never offers an empty password and never dials an unreachable host twice.
 - The first-boot account is created only on a device positively identified as first boot (`provisioning._establish_account`), never as a guess because a login failed, and never with an empty password. `Device.first_boot_checked` records that the check has run so it is not repeated.
 - Firmware is never pushed implicitly. Do not add a path that installs firmware without the operator opting in, on a device whose version was not read over a working login, or from a file that has not passed `firmware_file_problem()`. File names from a server go through `safe_firmware_name()`.
+- Network settings go through `models.validate_network()` before the device is contacted, and `provisioning.network_commands()` is the only place the command list is built (dry run and real run share it). A static address is reported as set only after `_await_login()` gets an answer on it; an address that already answers a ping is refused.
 - Never check first-boot state in a serial loop over discovered devices — use `CrestronFirstBoot.check_first_boot_batch` (or `cli._check_first_boot_states`), which fans out across a thread pool with a per-device time budget.
 
 ## Testing

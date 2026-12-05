@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
 from typing import Any
@@ -21,6 +23,105 @@ class NetworkConfig:
     subnet_mask: str = "255.255.255.0"
     gateway: str = ""
     dns_servers: list[str] = field(default_factory=list)
+
+
+_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?$")
+
+
+def _ipv4(value: str) -> ipaddress.IPv4Address | None:
+    """``value`` as an IPv4 address, or None.  ``010.1.1.1`` is not one."""
+    try:
+        return ipaddress.IPv4Address((value or "").strip())
+    except ValueError:
+        return None
+
+
+def hostname_problem(value: str) -> str | None:
+    """Why ``value`` cannot be a device hostname, or None."""
+    if _HOSTNAME_RE.match(value or ""):
+        return None
+    return ("Hostname must be 1-64 letters, digits or hyphens, and must not "
+            "start or end with a hyphen")
+
+
+def host_address_problem(value: str) -> str | None:
+    """Why ``value`` cannot be a device's own IPv4 address, or None."""
+    address = _ipv4(value)
+    if address is None:
+        return f"'{value}' is not an IPv4 address (four numbers, 0-255, no leading zeros)"
+    if (address.is_unspecified or address.is_loopback or address.is_multicast
+            or address.is_link_local or address.is_reserved
+            or address == ipaddress.IPv4Address("255.255.255.255")):
+        return f"{address} cannot be assigned to a device"
+    return None
+
+
+def subnet_mask_problem(value: str) -> str | None:
+    """Why ``value`` cannot be a subnet mask, or None."""
+    mask = _ipv4(value)
+    if mask is None:
+        return f"'{value}' is not a subnet mask"
+    bits = int(mask)
+    inverted = bits ^ 0xFFFFFFFF
+    if inverted & (inverted + 1):
+        return f"{mask} is not a subnet mask (its 1 bits are not contiguous)"
+    prefix = bin(bits).count("1")
+    if prefix < 8 or prefix > 30:
+        return f"{mask} (/{prefix}) leaves no usable device addresses"
+    return None
+
+
+def validate_network(net: NetworkConfig) -> list[str]:
+    """Everything wrong with ``net``, in the order an operator would fix it.
+
+    An empty list means the settings are self-consistent.  A wrong address,
+    mask or gateway takes a processor off the network the moment DHCP is
+    switched off, so nothing is sent until this returns nothing.
+    """
+    problems: list[str] = []
+    if net.mode not in ("dhcp", "static"):
+        return [f"Unknown network mode '{net.mode}'"]
+
+    if net.hostname:
+        problem = hostname_problem(net.hostname)
+        if problem:
+            problems.append(problem)
+    if net.mode == "dhcp":
+        return problems
+
+    for problem in (host_address_problem(net.ip_address),
+                    subnet_mask_problem(net.subnet_mask)):
+        if problem:
+            problems.append(problem)
+    gateway = _ipv4(net.gateway)
+    if gateway is None:
+        problems.append(f"Gateway '{net.gateway}' is not an IPv4 address")
+
+    for dns in net.dns_servers:
+        problem = host_address_problem(dns)
+        if problem:
+            problems.append(f"DNS server: {problem}")
+    if len(set(net.dns_servers)) != len(net.dns_servers):
+        problems.append("A DNS server is listed twice")
+
+    if problems:
+        return problems
+
+    address = ipaddress.IPv4Address(net.ip_address.strip())
+    network = ipaddress.IPv4Network(
+        f"{address}/{net.subnet_mask.strip()}", strict=False)
+    if address == network.network_address:
+        problems.append(f"{address} is the network address of {network}")
+    if address == network.broadcast_address:
+        problems.append(f"{address} is the broadcast address of {network}")
+    if gateway not in network:
+        problems.append(
+            f"Gateway {gateway} is not in the device's subnet {network}")
+    elif gateway == address:
+        problems.append("Gateway is the same as the device's own address")
+    elif gateway in (network.network_address, network.broadcast_address):
+        problems.append(f"Gateway {gateway} is not a usable address in {network}")
+    return problems
 
 
 @dataclass

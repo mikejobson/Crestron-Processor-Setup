@@ -31,7 +31,19 @@ from rich.text import Text
 from .config import load_config, save_config
 from .discovery import discover_devices, print_device_table
 from .firmware import cache_info, clear_cache, download_firmware, find_local_firmware
-from .models import CommonSettings, Config, Device, NetworkConfig, Profile, SKIP, resolve_profile
+from .models import (
+    SKIP,
+    CommonSettings,
+    Config,
+    Device,
+    NetworkConfig,
+    Profile,
+    host_address_problem,
+    hostname_problem,
+    resolve_profile,
+    subnet_mask_problem,
+    validate_network,
+)
 from .provisioning import (
     DeviceResult,
     _ParallelDisplay,
@@ -4213,39 +4225,72 @@ def _prompt_network_config(device_label: str = "") -> NetworkConfig | None:
     if mode is None or mode == "skip":
         return None
 
+    def _check(problem_for, optional: bool = False):
+        def _validate(text: str):
+            value = text.strip()
+            if not value:
+                return True if optional else "A value is required"
+            return problem_for(value) or True
+        return _validate
+
+    def _check_dns(text: str):
+        for entry in (e.strip() for e in text.split(",")):
+            if entry and host_address_problem(entry):
+                return f"DNS server: {host_address_problem(entry)}"
+        return True
+
     new_hostname = questionary.text(
-        f"{prefix}Hostname (blank to skip):", default=""
+        f"{prefix}Hostname (blank to skip):", default="",
+        validate=_check(hostname_problem, optional=True),
     ).ask()
+    if new_hostname is None:
+        return None
+    new_hostname = new_hostname.strip()
 
     if mode == "dhcp":
-        return NetworkConfig(mode="dhcp", hostname=new_hostname or "")
+        return NetworkConfig(mode="dhcp", hostname=new_hostname)
 
-    ip = questionary.text(f"{prefix}IP address:").ask()
-    if not ip:
-        return None
+    while True:
+        ip = questionary.text(
+            f"{prefix}IP address:", validate=_check(host_address_problem),
+        ).ask()
+        if not ip:
+            return None
 
-    mask = questionary.text(
-        f"{prefix}Subnet mask:", default="255.255.255.0"
-    ).ask()
-    if not mask:
-        return None
+        mask = questionary.text(
+            f"{prefix}Subnet mask:", default="255.255.255.0",
+            validate=_check(subnet_mask_problem),
+        ).ask()
+        if not mask:
+            return None
 
-    gw = questionary.text(f"{prefix}Default gateway:").ask()
-    if not gw:
-        return None
+        gw = questionary.text(
+            f"{prefix}Default gateway:", validate=_check(host_address_problem),
+        ).ask()
+        if not gw:
+            return None
 
-    dns_input = questionary.text(
-        f"{prefix}DNS servers (comma-separated, or blank to skip):",
-        default="",
-    ).ask()
+        dns_input = questionary.text(
+            f"{prefix}DNS servers (comma-separated, or blank to skip):",
+            default="", validate=_check_dns,
+        ).ask()
+        if dns_input is None:
+            return None
 
-    dns_servers = [s.strip() for s in (dns_input or "").split(",") if s.strip()]
-
-    return NetworkConfig(
-        mode="static",
-        hostname=new_hostname or "",
-        ip_address=ip,
-        subnet_mask=mask,
-        gateway=gw,
-        dns_servers=dns_servers,
-    )
+        net = NetworkConfig(
+            mode="static",
+            hostname=new_hostname,
+            ip_address=ip.strip(),
+            subnet_mask=mask.strip(),
+            gateway=gw.strip(),
+            dns_servers=[e.strip() for e in dns_input.split(",") if e.strip()],
+        )
+        # Each field is well-formed; now check they agree with each other.
+        problems = validate_network(net)
+        if not problems:
+            return net
+        for problem in problems:
+            console.print(f"[red][FAIL][/red] {escape(problem)}")
+        if not questionary.confirm("Enter the address settings again?",
+                                   default=True).ask():
+            return None
