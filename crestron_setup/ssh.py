@@ -17,16 +17,105 @@ from typing import Callable, Sequence
 
 import paramiko
 from rich.console import Console
+from rich.markup import escape
 import httpx
 
 # Regex matching the Crestron CLI prompt: MODEL> (e.g., CP4>, MC4>, TSW-1070>)
 PROMPT_RE = re.compile(rb"([A-Za-z0-9][-A-Za-z0-9]*[A-Za-z0-9])>")
-# Match the prompt at the end of output (possibly with trailing whitespace)
-PROMPT_END_RE = re.compile(rb"([A-Za-z0-9][-A-Za-z0-9]*[A-Za-z0-9])>\s*$")
+# Match the prompt at the end of output (possibly with trailing whitespace).
+# The prompt always starts a line, so text that merely ends in "word>" — a
+# usage line such as "LOAD <filename>" split across two reads — is not one.
+PROMPT_END_RE = re.compile(
+    rb"(?:^|[\r\n])[ \t]*([A-Za-z0-9][-A-Za-z0-9]*[A-Za-z0-9])>\s*$"
+)
 
 # Timeout waiting for prompt responses
 DEFAULT_TIMEOUT = 15
 CONNECT_TIMEOUT = 10
+# How long to wait for the first prompt after logging in
+LOGIN_PROMPT_TIMEOUT = 15
+
+# How the console reports a rejected command.  Both forms come from
+# crestron_command_reference.md ("ERROR: Bad or Incomplete Command",
+# "ERROR: BACnet stack is not running. ...").
+_ERROR_LINE_RE = re.compile(r"^\s*ERROR\b", re.IGNORECASE)
+_BAD_COMMAND = "bad or incomplete command"
+
+
+class CrestronError(Exception):
+    """Base class for console-session failures."""
+
+
+class PromptTimeout(CrestronError):
+    """No ``MODEL>`` prompt arrived in time, so the reply is incomplete.
+
+    The session is out of step with the device from here on: whatever the
+    device sends next belongs to this command, not the next one.  Callers
+    should abandon the session rather than send anything else on it.
+    """
+
+    def __init__(self, command: str, timeout: float, partial: str = ""):
+        self.command = redact_command(command)
+        self.timeout = timeout
+        self.partial = partial
+        super().__init__(
+            f"No prompt within {timeout:g}s after '{self.command}'"
+        )
+
+
+class ConnectionLost(CrestronError):
+    """The device closed the session while a reply was expected."""
+
+
+class NotAtPromptError(CrestronError):
+    """Logged in, but the console never showed a ``MODEL>`` prompt."""
+
+
+class FirstBootPromptError(NotAtPromptError):
+    """The device asked us to create the first admin account.
+
+    Anything sent now would be taken as the new username or password, so
+    the connection is refused instead.
+    """
+
+
+class CommandError(CrestronError):
+    """The device answered a command with an error."""
+
+    def __init__(self, command: str, reply: str):
+        self.command = redact_command(command)
+        self.reply = reply
+        super().__init__(f"'{self.command}' was rejected: {reply_error(reply)}")
+
+
+def reply_error(reply: str) -> str | None:
+    """Return the device's error line if ``reply`` reports a failure.
+
+    Returns None for a reply that does not look like an error.  Only the two
+    documented forms are recognised — a line starting with ``ERROR`` and
+    "Bad or Incomplete Command" — so a normal reply is never misread.
+    """
+    for line in reply.splitlines():
+        stripped = line.strip()
+        if _ERROR_LINE_RE.match(stripped) or _BAD_COMMAND in stripped.lower():
+            return stripped
+    return None
+
+
+def redact_command(command: str) -> str:
+    """Mask the password in a command before it is shown or logged."""
+    parts = command.split()
+    if not parts:
+        return command
+    verb = parts[0].upper()
+    if verb in ("ADDUSER", "RESETPASSWORD", "SSL"):
+        parts = ["-P:****" if p.upper().startswith("-P:") else p for p in parts]
+    elif verb.startswith("CERTIF") and len(parts) > 4 and parts[1].upper() == "ADDF":
+        # CERTIFICATE ADDF <file> <store> <password>
+        parts = parts[:4] + ["****"]
+    else:
+        return command
+    return " ".join(parts)
 
 # ── First-boot probe tuning ───────────────────────────────────────────────── #
 # The first-boot check runs against every discovered device, so it is tuned
@@ -55,7 +144,8 @@ class CrestronSSH:
         self.client: paramiko.SSHClient | None = None
         self.channel: paramiko.Channel | None = None
         self.model: str = ""
-        self._buffer = b""
+        # Set once the model is known, so only this device's prompt matches.
+        self._prompt_re: re.Pattern[bytes] | None = None
 
     def connect(self, timeout: int = CONNECT_TIMEOUT) -> str:
         """Connect and detect the processor model from the prompt.
@@ -63,6 +153,10 @@ class CrestronSSH:
         If use_key_auth is True, tries SSH agent and key files first.
         Falls back to password authentication if key auth fails.
         Returns the model name (e.g., 'CP4', 'MC4').
+
+        Raises FirstBootPromptError if the device is waiting for the first
+        admin account to be created, and NotAtPromptError if no console
+        prompt appears — in neither case is it safe to send commands.
         """
         self.client = paramiko.SSHClient()
         self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
@@ -72,29 +166,51 @@ class CrestronSSH:
         self.channel.settimeout(DEFAULT_TIMEOUT)
 
         # Read until we get the initial prompt
-        output = self._read_until_prompt(timeout=15)
-        if self.model:
-            return self.model
-        # Try to extract from whatever we got
-        m = PROMPT_RE.search(output)
-        if m:
-            self.model = m.group(1).decode()
+        try:
+            self._read_until_prompt(timeout=LOGIN_PROMPT_TIMEOUT,
+                                    stop_markers=(b"username:",))
+        except CrestronError as exc:
+            seen = exc.partial if isinstance(exc, PromptTimeout) else ""
+            self.disconnect(send_bye=False)
+            if "username:" in seen.lower():
+                raise FirstBootPromptError(
+                    f"{self.host} is in first-boot state — create the admin "
+                    "account (Provision) before using this"
+                ) from None
+            raise NotAtPromptError(
+                f"Logged in to {self.host} but no console prompt appeared"
+            ) from None
+        # From here on only this device's own prompt ends a reply.
+        self._prompt_re = re.compile(
+            rb"(?:^|[\r\n])[ \t]*" + re.escape(self.model.encode()) + rb">\s*$"
+        )
         return self.model
 
     def send_command(self, command: str, timeout: int = DEFAULT_TIMEOUT,
-                     label: str = "") -> str:
+                     label: str = "", check: bool = False) -> str:
         """Send a CLI command and return the response text.
 
-        Waits for the MODEL> prompt after the command output.
+        Waits for the MODEL> prompt after the command output.  Raises
+        PromptTimeout if it does not arrive and ConnectionLost if the
+        device hangs up first — the reply is never returned half-read.
+        With ``check=True`` an error reply raises CommandError.
         """
         if not self.channel:
             raise RuntimeError("Not connected")
+        if any(c in command for c in "\r\n\x00"):
+            # One line in, one command out: a line break smuggled in through
+            # a config value or batch cell would run as a second command.
+            raise ValueError("Command contains a line break or NUL")
 
         if label and self.console:
             self.console.print(f"  --- {label} ---")
 
+        # Drop anything left over from an earlier command so it cannot be
+        # mistaken for this one's reply.
+        self._drain()
+
         self.channel.sendall(command.encode() + b"\r")
-        raw = self._read_until_prompt(timeout=timeout)
+        raw = self._read_until_prompt(timeout=timeout, command=command)
 
         # Strip the echoed command from the start and the prompt from the end
         text = raw.decode("ascii", errors="ignore")
@@ -108,12 +224,18 @@ class CrestronSSH:
 
         response = "\n".join(lines).strip()
         if self.console and response:
-            self.console.print(f"    {response}")
+            self.console.print(f"    {escape(response)}")
+        if check and reply_error(response):
+            raise CommandError(command, response)
         return response
 
-    def disconnect(self) -> None:
-        """Send BYE and close the connection."""
-        if self.channel:
+    def disconnect(self, send_bye: bool = True) -> None:
+        """Send BYE and close the connection.
+
+        Pass ``send_bye=False`` when the session is not at a console prompt,
+        where "BYE" would be taken as input to whatever is being asked.
+        """
+        if self.channel and send_bye:
             try:
                 self.channel.sendall(b"BYE\r")
                 time.sleep(0.5)
@@ -132,29 +254,59 @@ class CrestronSSH:
         self.channel = None
         self.client = None
 
-    def _read_until_prompt(self, timeout: int = DEFAULT_TIMEOUT) -> bytes:
-        """Read channel output until a MODEL> prompt is found."""
+    def _drain(self) -> None:
+        """Discard any output already waiting on the channel."""
+        if not self.channel:
+            return
+        while self.channel.recv_ready():
+            if not self.channel.recv(4096):
+                break
+
+    def _read_until_prompt(self, timeout: float = DEFAULT_TIMEOUT,
+                           command: str = "",
+                           stop_markers: tuple[bytes, ...] = ()) -> bytes:
+        """Read channel output until a MODEL> prompt is found.
+
+        Raises PromptTimeout when the prompt does not arrive, or when one of
+        ``stop_markers`` (lower-case) shows up instead, and ConnectionLost if
+        the channel closes first.
+        """
         if not self.channel:
             raise RuntimeError("Not connected")
 
-        deadline = time.time() + timeout
+        prompt_re = self._prompt_re or PROMPT_END_RE
+        deadline = time.monotonic() + timeout
         buf = b""
 
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             if self.channel.recv_ready():
                 chunk = self.channel.recv(4096)
                 if not chunk:
-                    break
+                    raise ConnectionLost(
+                        f"{self.host} closed the session"
+                        + (f" during '{redact_command(command)}'" if command else "")
+                    )
                 buf += chunk
                 # Check for prompt at end of buffer
-                m = PROMPT_END_RE.search(buf)
+                m = prompt_re.search(buf)
                 if m:
-                    self.model = m.group(1).decode()
+                    if not self.model:
+                        self.model = m.group(1).decode()
                     return buf
+                if stop_markers:
+                    lowered = buf.lower()
+                    if any(marker in lowered for marker in stop_markers):
+                        break
+            elif getattr(self.channel, "closed", False):
+                raise ConnectionLost(
+                    f"{self.host} closed the session"
+                    + (f" during '{redact_command(command)}'" if command else "")
+                )
             else:
                 time.sleep(0.1)
 
-        return buf
+        raise PromptTimeout(command or "connect", timeout,
+                            buf.decode("ascii", errors="ignore"))
 
     def __enter__(self) -> CrestronSSH:
         self.connect()

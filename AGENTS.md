@@ -28,7 +28,7 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 
 **Discovery**: `discovery.py` broadcasts a 266-byte CIP packet on UDP 41794, parses `0x15` responses to extract hostname, model, firmware version, and MAC address. Requires root/admin privileges.
 
-**SSH**: `ssh.py` uses paramiko `invoke_shell()` with prompt detection via regex `[A-Za-z0-9-]+>`. The `CrestronSSH` class wraps connect/send_command/disconnect. `CrestronFirstBoot` handles the first-boot account creation flow (crestron/empty password → Username:/Password:/Verify prompts).
+**SSH**: `ssh.py` uses paramiko `invoke_shell()` with prompt detection via regex `[A-Za-z0-9-]+>`. The `CrestronSSH` class wraps connect/send_command/disconnect. `send_command()` never returns a half-read reply: it raises `PromptTimeout` when the prompt does not arrive and `ConnectionLost` when the device hangs up, and `connect()` raises `NotAtPromptError` (or `FirstBootPromptError`) rather than hand back a session that is not at a `MODEL>` prompt. A reply is not proof of success — pass `check=True`, or test it with `reply_error()`, wherever a rejected command must fail the step. `CrestronFirstBoot` handles the first-boot account creation flow (crestron/empty password → Username:/Password:/Verify prompts).
 
 **Provisioning**: `provisioning.py` runs 5 sequential phases (same as the legacy bash script):
 
@@ -55,6 +55,9 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 
 ## Common Pitfalls
 
+- A command that is accepted by `send_command()` may still have been **rejected by the device** (`ERROR: Bad or Incomplete Command`). Provisioning and the bulk push collect these and fail the device; new code that sends a setting must do the same.
+- After a `PromptTimeout` the session is out of step with the device — abandon it, do not send the next command.
+- Never put a password in an exception message or log line; `redact_command()` masks the commands that carry one.
 - Crestron SSH is NOT a standard shell — `exec_command()` will not work. Must use `invoke_shell()` with channel read/write and prompt regex matching.
 - `VER -V` output has **leading whitespace** — don't anchor with `^` when parsing.
 - The processor needs time after reboot before SFTP is ready (SSH may respond first). Firmware uploads happen **before** the reboot phase.
