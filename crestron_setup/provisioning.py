@@ -38,7 +38,10 @@ from .ssh import (
     CrestronFirstBoot,
     CrestronSSH,
     PromptTimeout,
-    check_ssh_ready,
+    LOGIN_OK,
+    LOGIN_REFUSED,
+    LOGIN_UNREACHABLE,
+    probe_login,
     reply_error,
     sftp_upload,
 )
@@ -363,26 +366,14 @@ def _run_provisioning_inner(
         tracker.start(0, "Checking credentials…")
         live.update(tracker)
 
-        with _quiet_ssh():
-            login_ok = not device.is_first_boot and _try_login(
-                host, username, password, use_key_auth=config.ssh_key_auth)
-
-        if not login_ok:
-            tracker.details[0] = "Creating account…"
-            live.update(tracker)
-            with _quiet_ssh():
-                created = CrestronFirstBoot.try_create_account(host, username, password)
-            if created:
-                tracker.ok(0, f"Account '{username}' created")
-            elif _try_login(host, username, password, use_key_auth=config.ssh_key_auth):
-                tracker.ok(0, f"Account '{username}' already exists")
-            else:
-                tracker.fail(0, "Cannot create account or log in")
-                live.update(tracker)
-                time.sleep(2)
-                return False
+        account = _establish_account(host, device, username, password, config)
+        if account.ok:
+            tracker.ok(0, account.detail)
         else:
-            tracker.ok(0, f"Logged in as '{username}'")
+            tracker.fail(0, account.detail)
+            live.update(tracker)
+            time.sleep(2)
+            return False
         live.update(tracker)
         time.sleep(2)  # Let processor settle
 
@@ -612,6 +603,7 @@ def _run_provisioning_inner(
             poll_interval = 5
             elapsed = 0
             came_back = False
+            refused = False
             next_ping_at = 0  # ping immediately on first iteration
             ping_ok = False
 
@@ -626,9 +618,17 @@ def _run_provisioning_inner(
                     ping_ok = _ping(host)
                     if ping_ok:
                         with _quiet_ssh():
-                            if check_ssh_ready(host, username, password, timeout=5, use_key_auth=config.ssh_key_auth):
-                                came_back = True
-                                break
+                            login = _login_state(
+                                host, username, password,
+                                use_key_auth=config.ssh_key_auth)
+                        if login == LOGIN_OK:
+                            came_back = True
+                            break
+                        if login == LOGIN_REFUSED:
+                            # Polling a refused login is how an account
+                            # gets locked out.  Stop at the first one.
+                            refused = True
+                            break
                     next_ping_at = elapsed + poll_interval
 
                 time.sleep(1)
@@ -636,6 +636,12 @@ def _run_provisioning_inner(
 
             if came_back:
                 tracker.ok(4, f"Back online after {elapsed}s")
+            elif refused:
+                tracker.fail(4, "Back online, but " + _login_failure(
+                    LOGIN_REFUSED, username))
+                live.update(tracker)
+                time.sleep(2)
+                return False
             else:
                 tracker.fail(4, f"Timed out after {reboot_timeout}s")
                 live.update(tracker)
@@ -751,10 +757,14 @@ def _run_dry_run_inner(
         tracker.start(0, "Checking connectivity…")
         live.update(tracker)
 
-        with _quiet_ssh():
-            login_ok = not device.is_first_boot and _try_login(
-                host, username, password, use_key_auth=config.ssh_key_auth,
-            )
+        login = LOGIN_UNREACHABLE
+        if not device.is_first_boot:
+            with _quiet_ssh():
+                login = _login_state(host, username, password,
+                                     use_key_auth=config.ssh_key_auth)
+            if login == LOGIN_REFUSED and _is_first_boot(host, device, config):
+                device.is_first_boot = True
+        login_ok = login == LOGIN_OK
 
         if device.is_first_boot:
             tracker.skip(
@@ -771,7 +781,7 @@ def _run_dry_run_inner(
         elif login_ok:
             tracker.ok(0, f"Login OK as '{username}'")
         else:
-            tracker.fail(0, "Cannot connect — verify credentials")
+            tracker.fail(0, _login_failure(login, username))
             live.update(tracker)
             time.sleep(2)
             return False
@@ -1465,10 +1475,17 @@ def _wait_for_reboot(
                     came_back = True
                     break
                 with _quiet_ssh():
-                    if check_ssh_ready(host, username, password, timeout=5,
-                                       use_key_auth=use_key_auth):
-                        came_back = True
-                        break
+                    login = _login_state(host, username, password,
+                                         use_key_auth=use_key_auth)
+                if login == LOGIN_OK:
+                    came_back = True
+                    break
+                if login == LOGIN_REFUSED:
+                    tracker.fail(phase, "Back online, but " + _login_failure(
+                        LOGIN_REFUSED, username))
+                    live.update(tracker)
+                    time.sleep(2)
+                    return False
             next_ping_at = elapsed + poll_interval
 
         live.update(tracker)
@@ -1518,11 +1535,110 @@ def _show_restore_results(
     console.print()
 
 
+def _login_state(host: str, username: str, password: str,
+                 use_key_auth: bool = False) -> str:
+    """One login attempt: LOGIN_OK, LOGIN_REFUSED or LOGIN_UNREACHABLE."""
+    return probe_login(host, username, password, timeout=5,
+                       use_key_auth=use_key_auth)
+
+
 def _try_login(host: str, username: str, password: str,
                use_key_auth: bool = False) -> bool:
     """Quick SSH login test."""
-    return check_ssh_ready(host, username, password, timeout=5,
-                           use_key_auth=use_key_auth)
+    return _login_state(host, username, password,
+                        use_key_auth=use_key_auth) == LOGIN_OK
+
+
+def _login_failure(state: str, username: str) -> str:
+    """Tracker text for a login that did not succeed."""
+    if state == LOGIN_REFUSED:
+        return (f"Login refused for '{username}' — check the username and "
+                "password. Not retried, so the account is not locked out")
+    return "No SSH answer — check the address, cabling and that SSH is enabled"
+
+
+def first_boot_web_ports(config: Config) -> tuple[int, ...]:
+    """Secure web ports this configuration moves devices to, other than 443.
+
+    A device this tool has provisioned serves its web UI there, so the
+    first-boot check must look there before it falls back to an SSH login.
+    """
+    ports: list[int] = []
+    candidates = [config.secure_web_port]
+    candidates += [p.secure_web_port for p in config.profiles.values()]
+    for value in candidates:
+        if isinstance(value, bool) or not isinstance(value, int):
+            continue
+        if 0 < value < 65536 and value != 443 and value not in ports:
+            ports.append(value)
+    return tuple(ports)
+
+
+def _is_first_boot(host: str, device: Device, config: Config) -> bool:
+    """Positively detect first boot, at most once per device."""
+    if device.first_boot_checked:
+        return device.is_first_boot
+    with _quiet_ssh():
+        found = CrestronFirstBoot.check_first_boot(
+            host, budget=config.discovery_probe_timeout,
+            web_ports=first_boot_web_ports(config))
+    device.first_boot_checked = True
+    return bool(found)
+
+
+@dataclass
+class _AccountResult:
+    ok: bool
+    detail: str
+
+
+def _establish_account(host: str, device: Device, username: str,
+                       password: str, config: Config) -> _AccountResult:
+    """Phase 1: end with a working login for ``username``, or say why not.
+
+    The rules that keep this from locking anyone out:
+
+    * A login the device refuses is tried once.  It is never repeated.
+    * The first-boot account is created only on a device that has been
+      positively identified as first boot — never as a guess because a
+      login failed.  On a provisioned device that guess is a failed login
+      as ``crestron``, on top of the one that just failed.
+    * An account is never created with an empty password.
+    """
+    if not device.is_first_boot:
+        with _quiet_ssh():
+            state = _login_state(host, username, password,
+                                 use_key_auth=config.ssh_key_auth)
+        if state == LOGIN_OK:
+            return _AccountResult(True, f"Logged in as '{username}'")
+        if state == LOGIN_UNREACHABLE:
+            return _AccountResult(False, _login_failure(state, username))
+        if not _is_first_boot(host, device, config):
+            return _AccountResult(False, _login_failure(state, username))
+        device.is_first_boot = True
+
+    if not password:
+        return _AccountResult(
+            False, "First boot — a password is required to create the account")
+
+    with _quiet_ssh():
+        created = CrestronFirstBoot.try_create_account(host, username, password)
+    if created:
+        return _AccountResult(True, f"Account '{username}' created")
+
+    # The account may have been created moments ago (a re-run, or a second
+    # operator).  One login settles it.
+    with _quiet_ssh():
+        state = _login_state(host, username, password,
+                             use_key_auth=config.ssh_key_auth)
+    if state == LOGIN_OK:
+        return _AccountResult(True, f"Account '{username}' already exists")
+    if state == LOGIN_REFUSED:
+        return _AccountResult(
+            False, f"Could not create '{username}' and the login was refused — "
+                   "not retried, so the account is not locked out")
+    return _AccountResult(
+        False, "Could not create the account — the device stopped answering")
 
 
 def _ping(host: str) -> bool:
