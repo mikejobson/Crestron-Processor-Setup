@@ -6,6 +6,7 @@ import difflib
 import os
 import platform
 import re
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -16,6 +17,7 @@ from .models import (
     CsrDefaults,
     ExtraCommand,
     FirmwareSource,
+    HOST_KEY_MODES,
     Profile,
     SKIP,
 )
@@ -85,6 +87,7 @@ _TOP_LEVEL_KEYS = (
     "last_project_file", "firmware_urls", "firmware_server",
     "install_firmware", "dns_servers", "discovery", "profiles",
     "csr_defaults", "certificates", "default_username", "ssh_key_auth",
+    "host_key_checking",
 )
 _PROFILE_SETTINGS = (
     "timezone", "ntp_server", "pubkey_file", "web_port", "secure_web_port",
@@ -154,6 +157,10 @@ def setting_problem(field: str, value: object) -> str | None:
     elif field == "pubkey_file":
         if not value or _CONTROL_RE.search(value):
             return "pubkey_file must be a file path or URL"
+    elif field == "host_key_checking":
+        if value.lower() not in HOST_KEY_MODES:
+            return ("host_key_checking must be one of "
+                    + ", ".join(HOST_KEY_MODES) + f", not '{value}'")
     return None
 
 
@@ -416,6 +423,15 @@ def load_config() -> Config:
         for key in _SECTION_KEYS["certificates"]
     })
 
+    host_keys = data.get("host_key_checking")
+    if host_keys is None:
+        host_keys = defaults.host_key_checking
+    problem = setting_problem("host_key_checking", host_keys)
+    if problem:
+        problems.append(problem)
+        host_keys = defaults.host_key_checking
+    host_keys = host_keys.lower()
+
     firmware_urls = data.get("firmware_urls")
     if firmware_urls is not None and not isinstance(firmware_urls, dict):
         problems.append("firmware_urls must be a mapping of model to URL")
@@ -442,6 +458,7 @@ def load_config() -> Config:
         certificates=certificates,
         default_username=_text(data, "default_username", "", "", problems),
         ssh_key_auth=_flag(data, "ssh_key_auth", True, problems),
+        host_key_checking=host_keys,
         **settings,  # type: ignore[arg-type]
     )
     if problems:
@@ -452,7 +469,7 @@ def load_config() -> Config:
 def save_config(config: Config) -> Path:
     """Save current config to the platform config directory."""
     path = _config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     # Build firmware_urls for YAML
     fw_urls: dict = {}
@@ -495,6 +512,7 @@ def save_config(config: Config) -> Path:
     if config.default_username:
         data["default_username"] = config.default_username
     data["ssh_key_auth"] = config.ssh_key_auth
+    data["host_key_checking"] = config.host_key_checking
 
     if config.profiles:
         data["profiles"] = _serialize_profiles(config.profiles)
@@ -525,6 +543,25 @@ def save_config(config: Config) -> Path:
             }.items() if v
         }
 
-    with open(path, "w") as f:
-        yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+    _write_private(path, yaml.dump(data, default_flow_style=False, sort_keys=False))
     return path
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` whole, readable only by its owner.
+
+    The config can hold firmware-server tokens (``firmware_urls`` headers),
+    so it is not left readable by other accounts on the computer, and a
+    crash part-way cannot leave half a file for the next start to refuse.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".config-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise

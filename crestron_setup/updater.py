@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
+import re
 import shutil
 import stat
 import sys
@@ -12,6 +14,7 @@ from enum import Enum, auto
 from pathlib import Path
 
 import httpx
+from rich.markup import escape
 
 from . import __version__
 
@@ -120,6 +123,44 @@ def _get_asset_name() -> str:
     return "crestron-setup-macos"
 
 
+CHECKSUMS_ASSET = "checksums.txt"
+# The update replaces the program that holds device passwords, so it is
+# only fetched from where GitHub serves release files.
+_TRUSTED_DOWNLOAD_PREFIX = f"https://github.com/{GITHUB_REPO}/releases/download/"
+
+
+def parse_checksums(text: str, name: str) -> str | None:
+    """The SHA-256 that a ``sha256sum`` listing gives for ``name``, or None."""
+    for line in text.splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]{64})[ \t]+\*?(.+)", line.strip())
+        if match and match.group(2).strip() == name:
+            return match.group(1).lower()
+    return None
+
+
+def _expected_checksum(assets: list, asset_name: str) -> str:
+    """Fetch the release's checksum for ``asset_name``.
+
+    Raises ValueError when the release does not give one: an update that
+    cannot be checked is not installed.
+    """
+    url = None
+    for asset in assets:
+        if asset.get("name") == CHECKSUMS_ASSET:
+            url = asset.get("browser_download_url")
+            break
+    if not url:
+        raise ValueError(f"the release has no {CHECKSUMS_ASSET} to check the download against")
+    if not str(url).startswith(_TRUSTED_DOWNLOAD_PREFIX):
+        raise ValueError(f"{CHECKSUMS_ASSET} is not served from the project's releases")
+    resp = httpx.get(url, timeout=15, follow_redirects=True)
+    resp.raise_for_status()
+    expected = parse_checksums(resp.text, asset_name)
+    if not expected:
+        raise ValueError(f"{CHECKSUMS_ASSET} has no entry for {asset_name}")
+    return expected
+
+
 def can_self_update(method: InstallMethod) -> bool:
     """Return True if we can perform an in-place binary update."""
     if method != InstallMethod.PYINSTALLER:
@@ -148,14 +189,26 @@ def self_update(console) -> bool:
         return False
 
     asset_name = _get_asset_name()
+    assets = [a for a in data.get("assets", []) if isinstance(a, dict)]
     download_url = None
-    for asset in data.get("assets", []):
-        if asset["name"] == asset_name:
-            download_url = asset["browser_download_url"]
+    for asset in assets:
+        if asset.get("name") == asset_name:
+            download_url = asset.get("browser_download_url")
             break
 
     if not download_url:
         console.print(f"[red][FAIL][/red] No asset '{asset_name}' in latest release.")
+        return False
+    if not str(download_url).startswith(_TRUSTED_DOWNLOAD_PREFIX):
+        console.print("[red][FAIL][/red] The release points somewhere other than "
+                      "the project's GitHub releases. Not updated.")
+        return False
+
+    try:
+        expected = _expected_checksum(assets, asset_name)
+    except Exception as exc:
+        console.print(f"[red][FAIL][/red] Cannot verify the update: "
+                      f"{escape(str(exc))}. Not updated.")
         return False
 
     exe = Path(sys.executable).resolve()
@@ -188,10 +241,19 @@ def self_update(console) -> bool:
                 console=console,
             ) as progress:
                 task = progress.add_task("Downloading", total=total or None)
+                digest = hashlib.sha256()
                 with os.fdopen(tmp_fd, "wb") as f:
                     for chunk in stream.iter_bytes(8192):
                         f.write(chunk)
+                        digest.update(chunk)
                         progress.advance(task, len(chunk))
+
+        # Checked before the file is made executable or put in place.
+        if digest.hexdigest() != expected:
+            raise ValueError(
+                "the download does not match the release checksum "
+                f"(expected {expected[:12]}…, got {digest.hexdigest()[:12]}…); "
+                "the running version was left in place")
 
         # Make executable
         tmp = Path(tmp_path)
@@ -212,7 +274,7 @@ def self_update(console) -> bool:
         console.print("[cyan][INFO][/cyan] Restart the application to use the new version.")
         return True
     except Exception as exc:
-        console.print(f"[red][FAIL][/red] Update failed: {exc}")
+        console.print(f"[red][FAIL][/red] Update failed: {escape(str(exc))}")
         # Clean up temp file
         try:
             os.unlink(tmp_path)

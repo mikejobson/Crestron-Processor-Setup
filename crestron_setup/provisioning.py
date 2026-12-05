@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
 import logging
 import os
@@ -27,8 +29,10 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from . import hostkeys
 from .firmware import plan_firmware
 from .models import (
+    HOST_KEYS_FIRST_BOOT,
     CommonSettings,
     Config,
     Device,
@@ -47,6 +51,9 @@ from .ssh import (
     CrestronSSH,
     PromptTimeout,
     LOGIN_OK,
+    HostKeyChanged,
+    HOST_KEY_CHANGED_TEXT,
+    LOGIN_KEY_CHANGED,
     LOGIN_REFUSED,
     LOGIN_UNREACHABLE,
     probe_login,
@@ -109,37 +116,132 @@ def _send_expecting_drop(ssh: CrestronSSH, command: str) -> bool:
     return True
 
 
+class PublicKeyError(Exception):
+    """The configured public key exists but must not be put on a device."""
+
+
+# The first word of an OpenSSH public-key line.
+_PUBKEY_LINE_RE = re.compile(
+    r"^(ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-[A-Za-z0-9-]+"
+    r"|sk-(?:ssh-ed25519|ecdsa-sha2-[A-Za-z0-9-]+)@openssh\.com)"
+    r"[ \t]+([A-Za-z0-9+/]+={0,3})(?:[ \t]+(.*))?$")
+
+
+def _pubkey_lines(text: str) -> list[re.Match]:
+    found = []
+    for line in text.splitlines():
+        match = _PUBKEY_LINE_RE.match(line.strip())
+        if match:
+            try:
+                base64.b64decode(match.group(2), validate=True)
+            except ValueError:
+                continue
+            found.append(match)
+    return found
+
+
+def pubkey_problem(text: str) -> str | None:
+    """Why ``text`` must not be uploaded as a public key, or None.
+
+    The file is copied to the device and registered against the admin
+    account, so the two mistakes that matter are refused: a private key
+    (``id_rsa`` typed for ``id_rsa.pub``) and something that is not a key
+    at all, such as a web server's error page.
+    """
+    if "PRIVATE KEY" in text:
+        return "is a private key — use the matching .pub file"
+    if not text.strip():
+        return "is empty"
+    if "BEGIN SSH2 PUBLIC KEY" in text or _pubkey_lines(text):
+        return None
+    return "does not contain an SSH public key"
+
+
+def pubkey_summary(path: Path) -> str:
+    """Key type, fingerprint and comment of the first key in ``path``.
+
+    Shown where the key is uploaded so the operator can see whose key is
+    being given administrator access.  Empty if it cannot be worked out.
+    """
+    try:
+        lines = _pubkey_lines(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return ""
+    if not lines:
+        return ""
+    keytype, blob, comment = lines[0].groups()
+    digest = hashlib.sha256(base64.b64decode(blob)).digest()
+    summary = f"{keytype} SHA256:{base64.b64encode(digest).decode().rstrip('=')}"
+    if comment:
+        summary += f" {comment.strip()}"
+    if len(lines) > 1:
+        summary += f" (+{len(lines) - 1} more)"
+    return summary
+
+
 def _resolve_pubkey(pubkey_file: str) -> Path | None:
     """Resolve a pubkey source (local path or URL) to a local file path.
 
-    If pubkey_file looks like a URL (http/https), downloads the content to a
-    temp file and returns that path. Otherwise treats it as a local path.
-    Returns None if the key cannot be resolved.
+    If pubkey_file is an https URL, downloads the content to a temp file
+    and returns that path. Otherwise treats it as a local path.
+
+    Returns None if there is no key to be had (no such file, or the URL
+    did not answer).  Raises PublicKeyError when there is one but it must
+    not be used: a private key, something that is not a key, or a URL
+    fetched without TLS — whoever can alter that reply chooses who gets
+    administrator access to the device.
     """
     parsed = urlparse(pubkey_file)
-    if parsed.scheme in ("http", "https"):
+    if parsed.scheme == "http":
+        raise PublicKeyError(
+            "The public key URL uses plain http, so the key could be swapped "
+            "on the way — use https or a local file")
+    if parsed.scheme == "https":
         try:
             import httpx
 
             resp = httpx.get(pubkey_file, timeout=15, follow_redirects=True)
             resp.raise_for_status()
             content = resp.text.strip()
-            if not content:
-                return None
-            # Use first key line if multiple are returned (e.g. GitHub .keys)
-            first_key = content.splitlines()[0]
-            # Write to a named temp file that persists for the session
-            tmp = tempfile.NamedTemporaryFile(
-                mode="w", suffix=".pub", prefix="crestron_key_", delete=False
-            )
-            tmp.write(first_key + "\n")
-            tmp.close()
-            return Path(tmp.name)
         except Exception:
             return None
-    else:
-        path = Path(pubkey_file).expanduser()
-        return path if path.exists() else None
+        if not content:
+            return None
+        problem = pubkey_problem(content)
+        keys = _pubkey_lines(content)
+        if problem or not keys:
+            raise PublicKeyError(
+                "The public key URL " + (problem or "does not contain an SSH public key"))
+        # Use first key line if multiple are returned (e.g. GitHub .keys)
+        first_key = keys[0].group(0)
+        # Write to a named temp file that persists for the session
+        tmp = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".pub", prefix="crestron_key_", delete=False
+        )
+        tmp.write(first_key + "\n")
+        tmp.close()
+        return Path(tmp.name)
+
+    path = Path(pubkey_file).expanduser()
+    if not path.is_file():
+        return None
+    try:
+        # A key file is a few hundred bytes; anything huge is not one.
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read(256 * 1024)
+    except OSError as exc:
+        raise PublicKeyError(
+            f"The public key file {path.name} cannot be read: "
+            f"{exc.strerror or exc}") from exc
+    problem = pubkey_problem(text)
+    if problem:
+        raise PublicKeyError(f"The public key file {path.name} {problem}")
+    return path
+
+
+def _pubkey_label(path: Path) -> str:
+    summary = pubkey_summary(path)
+    return f"{path.name} ({summary})" if summary else path.name
 
 
 _QUIET_LOGGERS = ("paramiko", "paramiko.transport", "cryptography")
@@ -383,7 +485,13 @@ def _run_provisioning(
     resolved: ResolvedProfile | None = None,
 ) -> bool:
     """Execute all phases inside a Live display. Returns True on success."""
-    pubkey_path = _resolve_pubkey(config.pubkey_file)
+    try:
+        pubkey_path = _resolve_pubkey(config.pubkey_file)
+    except PublicKeyError as exc:
+        # Decided before the device is contacted, like a bad address.
+        tracker.fail(1, f"{exc} — nothing was sent")
+        results["pubkey_error"] = str(exc)
+        return False
     # Track whether we downloaded the key (needs cleanup)
     _is_temp_key = pubkey_path is not None and str(pubkey_path).startswith(
         tempfile.gettempdir()
@@ -451,7 +559,7 @@ def _run_provisioning_inner(
             tracker.skip(1, "Key not found")
         else:
             if sftp_upload(host, username, password, str(pubkey_path), "/user", use_key_auth=config.ssh_key_auth):
-                tracker.ok(1, pubkey_path.name)
+                tracker.ok(1, _pubkey_label(pubkey_path))
             else:
                 tracker.fail(1, "Upload failed")
                 live.update(tracker)
@@ -712,7 +820,7 @@ def _run_dry_run_inner(
         if not pubkey_path:
             tracker.skip(1, "Key not found — would skip")
         else:
-            tracker.ok(1, f"Would upload {pubkey_path.name} → /user/")
+            tracker.ok(1, f"Would upload {_pubkey_label(pubkey_path)} → /user/")
             planned_uploads.append(f"{pubkey_path.name} → /user/{pubkey_path.name}")
         live.update(tracker)
 
@@ -1272,6 +1380,11 @@ def _run_restore(
 
         tracker.ok(0, "Initialize command accepted")
         live.update(tracker)
+        # The operator has ordered this device wiped.  Whether that also
+        # gives it a new host key is not documented, so its old key is
+        # dropped here rather than risk stopping between the two halves of
+        # a restore; the key it comes back with is recorded afresh.
+        hostkeys.forget(host)
 
         # ── Phase 2: Reboot (1 of 2) ──────────────────────────────────
         tracker.start(1, "Waiting for processor to go offline…")
@@ -1326,6 +1439,7 @@ def _run_restore(
             return False
         tracker.ok(3, "Back online in first-boot state")
         live.update(tracker)
+        hostkeys.forget(host)
 
         time.sleep(1)
 
@@ -1438,11 +1552,13 @@ def _await_restart(
                 tracker.ok(phase, detail)
                 live.update(tracker)
                 return True
-            if state == LOGIN_REFUSED:
+            if state in (LOGIN_REFUSED, LOGIN_KEY_CHANGED):
                 # Polling a refused login is how an account gets locked
-                # out.  Stop at the first one.
-                tracker.fail(phase, "Back online, but " + _login_failure(
-                    LOGIN_REFUSED, username))
+                # out, and a changed host key will not change back.  Stop
+                # at the first one.
+                detail = _login_failure(state, username)
+                tracker.fail(phase, "Back online, but "
+                             + detail[0].lower() + detail[1:])
                 live.update(tracker)
                 time.sleep(2)
                 return False
@@ -1592,6 +1708,12 @@ def _apply_network(host: str, username: str, password: str, net: NetworkConfig,
         raise CrestronError(
             f"Something answers at {net.ip_address} but refused the login — "
             "is the address already taken by another device?")
+    if state == LOGIN_KEY_CHANGED:
+        raise CrestronError(
+            f"Settings were sent, but {net.ip_address} answers with the SSH "
+            "host key of a different device seen there before, so it was not "
+            "logged into. If that device is gone, forget its key (Settings → "
+            f"SSH Host Keys) and check {net.ip_address} by hand")
     if state != LOGIN_OK:
         raise CrestronError(
             f"Settings were sent, but nothing answered at {net.ip_address} "
@@ -1644,7 +1766,8 @@ def install_firmware(host: str, username: str, password: str, package: Path,
 
 def _login_state(host: str, username: str, password: str,
                  use_key_auth: bool = False) -> str:
-    """One login attempt: LOGIN_OK, LOGIN_REFUSED or LOGIN_UNREACHABLE."""
+    """One login attempt: LOGIN_OK, LOGIN_REFUSED, LOGIN_KEY_CHANGED or
+    LOGIN_UNREACHABLE."""
     return probe_login(host, username, password, timeout=5,
                        use_key_auth=use_key_auth)
 
@@ -1661,6 +1784,8 @@ def _login_failure(state: str, username: str) -> str:
     if state == LOGIN_REFUSED:
         return (f"Login refused for '{username}' — check the username and "
                 "password. Not retried, so the account is not locked out")
+    if state == LOGIN_KEY_CHANGED:
+        return HOST_KEY_CHANGED_TEXT[0].upper() + HOST_KEY_CHANGED_TEXT[1:]
     return "No SSH answer — check the address, cabling and that SSH is enabled"
 
 
@@ -1720,6 +1845,12 @@ def _establish_account(host: str, device: Device, username: str,
             return _AccountResult(True, f"Logged in as '{username}'")
         if state == LOGIN_UNREACHABLE:
             return _AccountResult(False, _login_failure(state, username))
+        if state == LOGIN_KEY_CHANGED and \
+                hostkeys.mode() != HOST_KEYS_FIRST_BOOT:
+            # Not even asked whether it is first boot: a device that shows
+            # a new key and then asks for a new administrator password is
+            # exactly what an impostor would do.
+            return _AccountResult(False, _login_failure(state, username))
         if not _is_first_boot(host, device, config):
             return _AccountResult(False, _login_failure(state, username))
         device.is_first_boot = True
@@ -1728,8 +1859,11 @@ def _establish_account(host: str, device: Device, username: str,
         return _AccountResult(
             False, "First boot — a password is required to create the account")
 
-    with _quiet_ssh():
-        created = CrestronFirstBoot.try_create_account(host, username, password)
+    try:
+        with _quiet_ssh():
+            created = CrestronFirstBoot.try_create_account(host, username, password)
+    except HostKeyChanged:
+        return _AccountResult(False, _login_failure(LOGIN_KEY_CHANGED, username))
     if created:
         return _AccountResult(True, f"Account '{username}' created")
 
@@ -1744,6 +1878,8 @@ def _establish_account(host: str, device: Device, username: str,
         return _AccountResult(
             False, f"Could not create '{username}' and the login was refused — "
                    "not retried, so the account is not locked out")
+    if state == LOGIN_KEY_CHANGED:
+        return _AccountResult(False, _login_failure(state, username))
     return _AccountResult(
         False, "Could not create the account — the device stopped answering")
 

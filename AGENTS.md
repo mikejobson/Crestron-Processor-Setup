@@ -16,6 +16,7 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
   - `firmware.py` — Firmware download, version comparison, local file discovery
   - `certificates.py` — Certificate install (`install_certificate()`), shared by the single and bulk flows
   - `batch.py` — Batch device-list loading and validation
+  - `hostkeys.py` — The tool's own SSH `known_hosts` (trust on first use)
   - `config.py` — YAML config loading/saving with platform-aware paths
   - `models.py` — Data classes (`Device`, `Config`, `FirmwareSource`)
   - `__main__.py` — Entry point for `python -m crestron_setup`
@@ -31,6 +32,8 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 **Discovery**: `discovery.py` broadcasts a 266-byte CIP packet on UDP 41794, parses `0x15` responses to extract hostname, model, firmware version, and MAC address. Requires root/admin privileges.
 
 **SSH**: `ssh.py` uses paramiko `invoke_shell()` with prompt detection via regex `[A-Za-z0-9-]+>`. The `CrestronSSH` class wraps connect/send_command/disconnect. `send_command()` never returns a half-read reply: it raises `PromptTimeout` when the prompt does not arrive and `ConnectionLost` when the device hangs up, and `connect()` raises `NotAtPromptError` (or `FirstBootPromptError`) rather than hand back a session that is not at a `MODEL>` prompt. A reply is not proof of success — pass `check=True`, or test it with `reply_error()`, wherever a rejected command must fail the step. `CrestronFirstBoot` handles the first-boot account creation flow (crestron/empty password → Username:/Password:/Verify prompts).
+
+**Host keys**: every connection starts from `ssh.new_client()`, which checks the device against `hostkeys.py`'s store (a `known_hosts` beside the config file, written 0600). A host not seen before is recorded; a different key raises `HostKeyChanged` from `_connect_client()` before any login, and `probe_login()` reports it as `LOGIN_KEY_CHANGED`. `host_key_checking` (`strict` / `first-boot` / `off`) is applied process-wide by `hostkeys.configure()`, called from `main()`.
 
 **Provisioning**: `provisioning.py` runs 5 sequential phases (same as the legacy bash script):
 
@@ -61,6 +64,10 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 
 - A command that is accepted by `send_command()` may still have been **rejected by the device** (`ERROR: Bad or Incomplete Command`). Provisioning and the bulk push collect these and fail the device; new code that sends a setting must do the same.
 - After a `PromptTimeout` the session is out of step with the device — abandon it, do not send the next command.
+- Never construct `paramiko.SSHClient()` directly or use `AutoAddPolicy` — use `ssh.new_client()`. `LOGIN_KEY_CHANGED` is final like `LOGIN_REFUSED`: never poll it, and never treat it as "unreachable". Only `new_client(first_boot=True)` (account creation) may replace a recorded key, and only in `first-boot` mode; the restore flow forgets a key because the operator ordered the wipe.
+- Tests never touch the real host-key store: `tests/conftest.py` points `hostkeys.known_hosts_path` at a temp folder for every test. A fake SSH client needs `get_host_keys()`.
+- `save_config()` and the host-key store write through a temp file and `os.replace`, mode 0600. Do not write either with a plain `open(path, "w")`.
+- `provisioning._resolve_pubkey()` raises `PublicKeyError` for a private key, a non-key or an `http` URL; `None` still means "no key, skip the step". The self-update installs nothing it cannot check against the release's `checksums.txt`.
 - Never put a password in an exception message or log line; `redact_command()` masks the commands that carry one.
 - Crestron SSH is NOT a standard shell — `exec_command()` will not work. Must use `invoke_shell()` with channel read/write and prompt regex matching.
 - `VER -V` output has **leading whitespace** — don't anchor with `^` when parsing.

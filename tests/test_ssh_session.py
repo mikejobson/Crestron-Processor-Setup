@@ -193,6 +193,9 @@ class FakeClient:
     def set_missing_host_key_policy(self, _policy):
         pass
 
+    def get_host_keys(self):
+        return ssh.paramiko.HostKeys()
+
     def invoke_shell(self, **_kwargs):
         return self._channel
 
