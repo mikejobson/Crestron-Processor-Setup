@@ -46,7 +46,7 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 
 **Firmware**: `firmware.py` downloads from per-model URLs configured in YAML, caches in `~/.cache/crestron-setup/firmware/`, falls back to a local firmware directory. Every download goes through `_fetch()` (temp file, hash, archive check, then rename). `plan_firmware()` is the single place that decides whether a device gets firmware: both versions must pass `is_version()` and the package must be strictly newer. "Cannot tell" always means leave it alone.
 
-**Config**: `config.py` loads from `~/.config/crestron-setup/config.yaml` (macOS/Linux) or `%APPDATA%\crestron-setup\config.yaml` (Windows). A local `config.yaml` takes priority.
+**Config**: `config.py` loads from `~/.config/crestron-setup/config.yaml` (macOS/Linux) or `%APPDATA%\crestron-setup\config.yaml` (Windows). A local `config.yaml` takes priority. `load_config()` raises `ConfigError` listing every problem (unknown keys, wrong types, invalid YAML) and the tool does not start. It parses with `_ConfigLoader`, where only `true`/`false` are booleans and only plain decimals are numbers, so `OFF` and `033` stay text. A new setting must be added to `_TOP_LEVEL_KEYS` (and `_PROFILE_SETTINGS` if a profile may override it) and given a rule in `setting_problem()`.
 
 **CLI**: `cli.py` uses `rich` (tables, progress bars) and `questionary` (arrow-key menus, checkboxes, password prompts) for the interactive console.
 
@@ -78,6 +78,8 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 - Network settings go through `models.validate_network()` before the device is contacted, and `provisioning.network_commands()` is the only place the command list is built (dry run and real run share it). A static address is reported as set only after `_await_login()` gets an answer on it; an address that already answers a ping is refused.
 - A restart is sent with `provisioning._send_restart_command()` and waited for with `_await_restart()`, which requires the device to be seen offline and then back. Never report a reboot from a fixed sleep, and never swallow a failure to send the command. A factory restore is confirmed by `check_first_boot()` being true afterwards. Tests fake time by patching `provisioning._clock` and `time.sleep`.
 - Certificates go through `certificates.install_certificate()`. `SSL CA` is sent only after the WEBSERVER add was accepted; certificate replies are judged with `reply_problem()` because they do not all say `ERROR`. File names and the key password become words of a console command, so `plan_problems()` refuses any that would split or extend it.
+- `resolve_profile()` raises `UnknownProfileError` for a name that is not defined. Never catch it and continue with the defaults: a profile exists to keep settings off a device.
+- `FIPSMODE ON` is not in the command reference (only `OFF`; `RESTORE` enables FIPS). The config accepts it and `models.setting_warnings()` flags it.
 - Never check first-boot state in a serial loop over discovered devices — use `CrestronFirstBoot.check_first_boot_batch` (or `cli._check_first_boot_states`), which fans out across a thread pool with a per-device time budget.
 
 ## Testing

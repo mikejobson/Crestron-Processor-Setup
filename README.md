@@ -109,6 +109,8 @@ Copy `config.example.yaml` to get started. Key settings:
 | `default_username` | _(empty)_                | Pre-filled username for SSH connection prompts                           |
 | `ssh_key_auth`     | `true`                   | Try SSH key auth (agent + key files) before prompting for password       |
 
+The file is checked when the tool starts. A misspelt setting name, a value of the wrong kind (`web_port: eighty`) or a file that is not valid YAML stops the tool with a list of what to fix; it does not start on defaults. Values are read as typed: `fips_mode: OFF` is the text OFF and `timezone: 033` is 033, whether or not they are in quotes.
+
 Discovery behaviour is tuned under the `discovery` key:
 
 | Setting          | Default | Description                                                        |
@@ -299,15 +301,16 @@ profiles:
 
   locked-down:
     models: ["CP4*", "MC4*"]
-    fips_mode: "ON" # Override a value
-    user_login_attempts: 3
+    user_login_attempts: 3 # Override a value
     user_lockout_time: "30m"
 ```
 
 Key concepts:
 
-- **`false`** = skip this command entirely (it won't be sent to the device)
+- **`false`** = skip this command entirely (it won't be sent to the device). Only a literal `false` means skip: `fips_mode: OFF` is the value OFF
 - **Omitted** = inherit the default value
+- A device asked to use a profile that is not defined is **not provisioned**. It never falls back to the defaults
+- **`fips_mode: "ON"`** is accepted, with a warning: the device command reference documents only `FIPSMODE OFF` and says FIPS mode is enabled with `RESTORE`. If the device rejects the command, the run fails at the Configure step
 - **`models`** = glob patterns matched against `device.model` for auto-suggestion
 - **`extra_commands`** = custom CLI commands run after standard phase 3 configuration
 

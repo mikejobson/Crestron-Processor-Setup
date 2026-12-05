@@ -124,7 +124,8 @@ profiles:
   # Example: locked-down processors with stricter security
   # locked-down:
   #   models: ["CP4*", "MC4*", "PRO4*"]
-  #   fips_mode: "ON"
+  #   # fips_mode: "ON" is accepted but may be rejected by the device: its
+  #   # command reference documents only FIPSMODE OFF (RESTORE enables FIPS).
   #   user_login_attempts: 3
   #   user_lockout_time: "30m"
   #   login_attempts: 5
