@@ -90,6 +90,29 @@ python -m crestron_setup
 sudo .venv/bin/python -m crestron_setup
 ```
 
+### Without Prompts: `plan`
+
+The console needs a terminal. For a script or a CI job there is one command that asks nothing and changes nothing — the dry run of a batch file:
+
+```bash
+export CRESTRON_SETUP_PASSWORD='…'          # or: --password-file ~/.crestron-pw (chmod 600)
+crestron-setup plan --batch devices.csv --username admin --out plan.json
+```
+
+It checks the config and the batch file, logs into each device **once** to read its model, firmware and current settings, and writes what provisioning would send as JSON: per device, the steps, the planned commands (the same list the real run sends) and any warnings. Summary lines go to standard error; without `--out` the JSON goes to standard output.
+
+| Exit status | Meaning                                                                      |
+| ----------- | ---------------------------------------------------------------------------- |
+| `0`         | Every device was read and has a plan                                         |
+| `1`         | At least one device could not be read (the others are still in the JSON)     |
+| `2`         | Nothing was contacted: bad arguments, config, batch file or credentials      |
+
+The shared password is read from an environment variable (`--password-env`, default `CRESTRON_SETUP_PASSWORD`) or a file that only you can read. There is deliberately no `--password` option — command lines show up in process lists and shell history. Rows with their own credentials in the batch file use those. With `ssh_key_auth` on, no password is needed at all.
+
+`plan` never creates an account: a device in first-boot state is reported as such with an empty plan. Applying a batch is still done from the console, where it is confirmed.
+
+`crestron-setup --version` and `--help` work anywhere.
+
 ## Configuration
 
 Settings are stored in `~/.config/crestron-setup/config.yaml` (macOS/Linux) or `%APPDATA%\crestron-setup\config.yaml` (Windows). A local `config.yaml` in the working directory takes priority.

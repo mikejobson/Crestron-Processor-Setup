@@ -9,11 +9,13 @@ import pytest
 
 MODULES = [
     "crestron_setup",
+    "crestron_setup.accounts",
     "crestron_setup.cli",
     "crestron_setup.config",
     "crestron_setup.ctp",
     "crestron_setup.discovery",
     "crestron_setup.firmware",
+    "crestron_setup.headless",
     "crestron_setup.hostkeys",
     "crestron_setup.models",
     "crestron_setup.provisioning",
