@@ -267,19 +267,36 @@ class ResolvedProfile:
     extra_commands: list[ExtraCommand]
 
 
+class UnknownProfileError(ValueError):
+    """A profile was asked for by a name the config does not define."""
+
+    def __init__(self, name: str, known: list[str]):
+        self.name = name
+        self.known = known
+        listed = ", ".join(known) if known else "none are defined"
+        super().__init__(f"Profile '{name}' is not in the config ({listed})")
+
+
 def resolve_profile(profile_name: str | None, config: Config) -> ResolvedProfile:
     """Merge a named profile with default config values.
 
     Returns a ResolvedProfile with effective config, skipped fields, and
-    extra commands.  If profile_name is None or not found, returns the
-    default config with no skips.
+    extra commands.  ``None``, ``""`` and ``"default"`` (unless a profile
+    of that name is defined) mean the defaults.
+
+    Raises UnknownProfileError for any other name that is not defined.  A
+    profile exists to hold a device back from settings it must not get;
+    quietly applying the defaults in its place does the opposite.
     """
     skipped: set[str] = set()
     extras: list[ExtraCommand] = []
 
+    if profile_name and profile_name not in config.profiles and profile_name != "default":
+        raise UnknownProfileError(profile_name, sorted(config.profiles))
+
     if not profile_name or profile_name not in config.profiles:
         return ResolvedProfile(
-            name=profile_name or "default",
+            name="default",
             config=config,
             skipped=skipped,
             extra_commands=extras,
@@ -307,6 +324,34 @@ def resolve_profile(profile_name: str | None, config: Config) -> ResolvedProfile
         skipped=skipped,
         extra_commands=extras,
     )
+
+
+def setting_warnings(config: Config) -> list[str]:
+    """Things about ``config`` an operator should know before a run.
+
+    Not errors: the settings are well-formed, but what they do on a device
+    is not what the setting's name suggests.
+    """
+    warnings: list[str] = []
+    fips = {"defaults": config.fips_mode}
+    fips.update({f"profile '{name}'": p.fips_mode for name, p in config.profiles.items()})
+    on = [where for where, value in fips.items()
+          if isinstance(value, str) and value.upper() == "ON"]
+    if on:
+        warnings.append(
+            "fips_mode is ON in " + ", ".join(on) + ". The device command "
+            "reference documents only FIPSMODE OFF and says to use RESTORE to "
+            "enable FIPS mode, so the device may reject FIPSMODE ON; a rejected "
+            "setting fails the provisioning run."
+        )
+    for where, cfg in [("defaults", config)] + [
+            (f"profile '{name}'", p) for name, p in config.profiles.items()]:
+        for fld, what in (("login_attempts", "console"), ("user_login_attempts", "user")):
+            if getattr(cfg, fld) == 0:
+                warnings.append(
+                    f"{fld} is 0 in {where}: the device allows unlimited {what} "
+                    "login attempts (no lockout).")
+    return warnings
 
 
 @dataclass

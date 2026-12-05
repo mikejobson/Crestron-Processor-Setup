@@ -35,7 +35,7 @@ from .certificates import (
     optional_path,
     plan_problems,
 )
-from .config import load_config, save_config
+from .config import ConfigError, load_config, save_config, setting_problem
 from .discovery import discover_devices, print_device_table
 from .firmware import cache_info, clear_cache, download_firmware, find_local_firmware
 from .models import (
@@ -48,6 +48,7 @@ from .models import (
     host_address_problem,
     hostname_problem,
     resolve_profile,
+    setting_warnings,
     subnet_mask_problem,
     validate_network,
 )
@@ -328,7 +329,16 @@ def _pause() -> None:
 def main() -> None:
     """Entry point for the Crestron setup console."""
     global _update_info, _install_method
-    config = load_config()
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        # Starting on defaults would push settings nobody chose.
+        console.print(f"[red][FAIL][/red] The config file cannot be used: "
+                      f"{escape(str(exc.path))}")
+        for problem in exc.problems:
+            console.print(f"  • {escape(problem)}")
+        console.print("\n[dim]Fix the file and start again. Nothing was contacted.[/dim]")
+        raise SystemExit(2) from None
 
     # Start update check in background so it doesn't slow startup
     _install_method = detect_install_method()
@@ -346,6 +356,8 @@ def main() -> None:
     while True:
         _clear()
         _banner()
+        for warning in setting_warnings(config):
+            console.print(f"[yellow][WARN][/yellow] {escape(warning)}\n")
 
         menu_choices = [
             questionary.Choice("Discover Devices", value="discover"),
@@ -3750,12 +3762,33 @@ def _edit_setting(config: Config) -> Config:
         f"{field}:", default=str(current)
     ).ask()
 
-    if new_value is not None:
-        if field in ("web_port", "secure_web_port"):
-            setattr(config, field, int(new_value))
-        else:
-            setattr(config, field, new_value)
+    if new_value is None:
+        return config
+    new_value = new_value.strip()
 
+    value: object = new_value
+    if field in ("web_port", "secure_web_port"):
+        if not new_value.isdigit():
+            console.print(f"[red][FAIL][/red] {field} must be a whole number. Not changed.")
+            return config
+        value = int(new_value)
+    elif field == "fips_mode":
+        value = new_value.upper()
+
+    if field in ("web_port", "secure_web_port", "ntp_server", "pubkey_file", "fips_mode"):
+        problem = setting_problem(field, value)
+        other = "secure_web_port" if field == "web_port" else "web_port"
+        if not problem and field in ("web_port", "secure_web_port") \
+                and value == getattr(config, other):
+            problem = f"{field} must be different from {other}"
+        if problem:
+            console.print(f"[red][FAIL][/red] {escape(problem)}. Not changed.")
+            return config
+
+    setattr(config, field, value)
+    for warning in setting_warnings(config):
+        if field in warning:
+            console.print(f"[yellow][WARN][/yellow] {escape(warning)}")
     return config
 
 

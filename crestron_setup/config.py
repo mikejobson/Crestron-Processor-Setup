@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import platform
+import re
 from pathlib import Path
 
 import yaml
@@ -33,6 +35,142 @@ def _config_path() -> Path:
     return _config_dir() / "config.yaml"
 
 
+class ConfigError(Exception):
+    """The config file cannot be used as written.
+
+    ``problems`` lists everything wrong with it.  The tool does not start
+    on a config it only half understands: a misspelt key or a value read
+    as something else silently becomes a default, and the default is then
+    pushed to a processor.
+    """
+
+    def __init__(self, path: Path, problems: list[str]):
+        self.path = path
+        self.problems = problems
+        super().__init__(f"{path}: " + "; ".join(problems))
+
+
+class _ConfigLoader(yaml.SafeLoader):
+    """SafeLoader that reads values as an operator would.
+
+    Stock YAML 1.1 turns ``OFF``/``ON``/``yes``/``no`` into booleans and
+    ``033`` into the octal number 27.  For this file that meant
+    ``fips_mode: OFF`` in a profile was read as "skip this setting" and
+    ``timezone: 033`` set timezone 27.  Here only true/false are booleans,
+    only plain decimal digits are numbers, and everything else is the text
+    that was typed.
+    """
+
+
+_ConfigLoader.yaml_implicit_resolvers = {
+    first: [(tag, rx) for tag, rx in resolvers
+            if tag.rsplit(":", 1)[-1] not in ("bool", "int", "float", "timestamp")]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_ConfigLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool",
+    re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
+_ConfigLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:int",
+    re.compile(r"^[-+]?(?:0|[1-9][0-9]*)$"), list("-+0123456789"))
+_ConfigLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:float",
+    re.compile(r"^[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)$"), list("-+0123456789."))
+
+
+_TOP_LEVEL_KEYS = (
+    "timezone", "ntp_server", "pubkey_file", "firmware_dir", "web_port",
+    "secure_web_port", "user_login_attempts", "user_lockout_time",
+    "login_attempts", "lockout_time", "fips_mode", "last_program_file",
+    "last_project_file", "firmware_urls", "firmware_server",
+    "install_firmware", "dns_servers", "discovery", "profiles",
+    "csr_defaults", "certificates", "default_username", "ssh_key_auth",
+)
+_PROFILE_SETTINGS = (
+    "timezone", "ntp_server", "pubkey_file", "web_port", "secure_web_port",
+    "user_login_attempts", "user_lockout_time", "login_attempts",
+    "lockout_time", "fips_mode",
+)
+_PROFILE_KEYS = ("models", "extra_commands") + _PROFILE_SETTINGS
+_PORT_FIELDS = ("web_port", "secure_web_port")
+_ATTEMPT_FIELDS = ("user_login_attempts", "login_attempts")
+_LOCKOUT_FIELDS = ("user_lockout_time", "lockout_time")
+_SECTION_KEYS = {
+    "discovery": ("timeout", "broadcast_count", "probe_timeout", "probe_workers"),
+    "csr_defaults": ("country", "state", "locality", "organization",
+                     "organizational_unit", "email"),
+    "certificates": ("cert_file", "intermediate_file", "root_ca_file"),
+}
+
+_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+_LOCKOUT_RE = re.compile(r"^(?:-1|[0-9]+[hmHM]?)$")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _unknown_keys(found, known, where: str) -> list[str]:
+    problems = []
+    for key in found:
+        if key in known:
+            continue
+        close = difflib.get_close_matches(str(key), known, n=1)
+        hint = f" — did you mean '{close[0]}'?" if close else ""
+        problems.append(f"{where}: unknown setting '{key}'{hint}")
+    return problems
+
+
+def setting_problem(field: str, value: object) -> str | None:
+    """Why ``value`` cannot be used for the setting ``field``, or None.
+
+    Every one of these values becomes part of a console command, so each
+    must be a single well-formed word of the right kind.
+    """
+    if field in _PORT_FIELDS:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return f"{field} must be a whole number, not {value!r}"
+        if not 1 <= value <= 65535:
+            return f"{field} must be between 1 and 65535, not {value}"
+        return None
+    if field in _ATTEMPT_FIELDS:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return f"{field} must be a whole number, not {value!r}"
+        if value < -1:
+            return f"{field} must be 0 or more (or -1 for the device default)"
+        return None
+    if not isinstance(value, str):
+        return f"{field} must be text, not {value!r} — put it in quotes"
+    if field == "timezone":
+        if not re.fullmatch(r"[0-9]{1,3}", value):
+            return f"timezone must be a timezone number such as 33, not '{value}'"
+    elif field == "ntp_server":
+        if not _HOST_RE.match(value):
+            return f"ntp_server must be a host name or address, not '{value}'"
+    elif field in _LOCKOUT_FIELDS:
+        if not _LOCKOUT_RE.match(value):
+            return (f"{field} must be a number of minutes or hours such as "
+                    f"5m or 1h, not '{value}'")
+    elif field == "fips_mode":
+        if value.upper() not in ("ON", "OFF"):
+            return f"fips_mode must be ON or OFF, not '{value}'"
+    elif field == "pubkey_file":
+        if not value or _CONTROL_RE.search(value):
+            return "pubkey_file must be a file path or URL"
+    return None
+
+
+def _coerce(field: str, value: object) -> object:
+    """Bring a loaded value to the type its setting uses, where that is safe."""
+    if field in _PORT_FIELDS + _ATTEMPT_FIELDS:
+        if isinstance(value, str) and re.fullmatch(r"[-+]?[0-9]+", value.strip()):
+            return int(value.strip())
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        # timezone: 33, lockout_time: 0 — a bare number where text is used.
+        return str(value)
+    if isinstance(value, str) and field == "fips_mode":
+        return value.upper()
+    return value
+
+
 def _parse_firmware_urls(raw: dict | None) -> dict[str, FirmwareSource]:
     """Parse firmware_urls section from YAML into FirmwareSource objects."""
     if not raw:
@@ -49,57 +187,83 @@ def _parse_firmware_urls(raw: dict | None) -> dict[str, FirmwareSource]:
     return result
 
 
-def _parse_profiles(raw: dict | None) -> dict[str, Profile]:
-    """Parse profiles section from YAML into Profile objects."""
+def _parse_profiles(raw: object, problems: list[str] | None = None) -> dict[str, Profile]:
+    """Parse profiles section from YAML into Profile objects.
+
+    Anything that cannot be understood is appended to ``problems``.
+    """
+    if problems is None:
+        problems = []
     if not raw:
         return {}
+    if not isinstance(raw, dict):
+        problems.append("profiles: must be a mapping of profile name to settings")
+        return {}
     result: dict[str, Profile] = {}
-    # Settings that can be overridden (must match Profile field names)
-    setting_fields = {
-        "timezone", "ntp_server", "pubkey_file", "web_port",
-        "secure_web_port", "user_login_attempts", "user_lockout_time",
-        "login_attempts", "lockout_time", "fips_mode",
-    }
-    int_fields = {
-        "web_port", "secure_web_port", "user_login_attempts", "login_attempts",
-    }
 
     for name, pdata in raw.items():
-        if not isinstance(pdata, dict):
+        where = f"profile '{name}'"
+        if not isinstance(name, str) or not name.strip():
+            problems.append(f"profiles: '{name}' is not a usable profile name")
             continue
+        if pdata is None:
+            pdata = {}
+        if not isinstance(pdata, dict):
+            problems.append(f"{where}: must be a mapping of settings")
+            continue
+        problems.extend(_unknown_keys(pdata, _PROFILE_KEYS, where))
         kwargs: dict = {}
 
         # Model patterns
-        models = pdata.get("models", [])
+        models = pdata.get("models") or []
         if isinstance(models, str):
             models = [models]
+        if not isinstance(models, list) or not all(isinstance(m, str) for m in models):
+            problems.append(f"{where}: models must be a list of model patterns")
+            models = []
         kwargs["models"] = models
 
         # Extra commands
-        raw_cmds = pdata.get("extra_commands", [])
+        raw_cmds = pdata.get("extra_commands") or []
+        if not isinstance(raw_cmds, list):
+            problems.append(f"{where}: extra_commands must be a list")
+            raw_cmds = []
         extras: list[ExtraCommand] = []
         for cmd in raw_cmds:
             if isinstance(cmd, str):
-                extras.append(ExtraCommand(command=cmd))
-            elif isinstance(cmd, dict):
-                extras.append(ExtraCommand(
-                    command=cmd.get("command", ""),
-                    label=cmd.get("label", ""),
-                ))
+                extra = ExtraCommand(command=cmd)
+            elif isinstance(cmd, dict) and isinstance(cmd.get("command"), str):
+                extra = ExtraCommand(command=cmd["command"],
+                                     label=str(cmd.get("label") or ""))
+            else:
+                problems.append(f"{where}: extra command {cmd!r} must be text, "
+                                "or a mapping with a 'command'")
+                continue
+            if not extra.command.strip() or _CONTROL_RE.search(extra.command):
+                problems.append(f"{where}: extra command {extra.command!r} must be "
+                                "one non-empty line")
+                continue
+            extras.append(extra)
         kwargs["extra_commands"] = extras
 
-        # Setting overrides
-        for fld in setting_fields:
-            if fld in pdata:
-                val = pdata[fld]
-                if val is False:
-                    kwargs[fld] = SKIP
-                elif fld in int_fields:
-                    kwargs[fld] = int(val)
-                elif fld == "fips_mode":
-                    kwargs[fld] = str(val).upper()
-                else:
-                    kwargs[fld] = str(val)
+        # Setting overrides.  Only a real ``false`` means "skip".
+        for fld in _PROFILE_SETTINGS:
+            if fld not in pdata or pdata[fld] is None:
+                continue
+            val = pdata[fld]
+            if val is False:
+                kwargs[fld] = SKIP
+                continue
+            if val is True:
+                problems.append(f"{where}: {fld} cannot be 'true' — give a value, "
+                                "or false to skip the setting")
+                continue
+            val = _coerce(fld, val)
+            problem = setting_problem(fld, val)
+            if problem:
+                problems.append(f"{where}: {problem}")
+                continue
+            kwargs[fld] = val
 
         result[name] = Profile(**kwargs)
     return result
@@ -148,70 +312,141 @@ def _parse_dns_servers(raw: object) -> list[str]:
     return [p.strip() for p in parts if str(p).strip()]
 
 
-def load_config() -> Config:
-    """Load config from YAML, falling back to defaults for missing keys."""
-    # Check local config first, then platform config dir
+def _section(data: dict, key: str, problems: list[str]) -> dict:
+    """A nested mapping from the config, checked for unknown keys."""
+    raw = data.get(key)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        problems.append(f"{key}: must be a mapping")
+        return {}
+    problems.extend(_unknown_keys(raw, _SECTION_KEYS[key], key))
+    return raw
+
+
+def _number(raw: dict, key: str, default, kind, minimum, where: str,
+            problems: list[str]):
+    """A numeric option with a floor; a bad value is a problem, not a crash."""
+    value = raw.get(key, default)
+    if isinstance(value, str):
+        try:
+            value = kind(value.strip())
+        except ValueError:
+            pass
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        problems.append(f"{where}{key} must be a number, not {value!r}")
+        return default
+    return max(minimum, kind(value))
+
+
+def _text(raw: dict, key: str, default: str, where: str, problems: list[str]) -> str:
+    value = raw.get(key, default)
+    if value is None:
+        return default
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    if not isinstance(value, str) or _CONTROL_RE.search(value):
+        problems.append(f"{where}{key} must be text, not {value!r}")
+        return default
+    return value
+
+
+def _flag(raw: dict, key: str, default: bool, problems: list[str]) -> bool:
+    value = raw.get(key, default)
+    if not isinstance(value, bool):
+        problems.append(f"{key} must be true or false, not {value!r}")
+        return default
+    return value
+
+
+def find_config_path() -> Path:
+    """The config file that load_config() reads: local first, then per-user."""
     local = Path("config.yaml")
-    path = local if local.exists() else _config_path()
+    return local if local.exists() else _config_path()
 
-    data: dict = {}
+
+def load_config() -> Config:
+    """Load config from YAML, falling back to defaults for missing keys.
+
+    Raises ConfigError, listing every problem, if the file cannot be read
+    as written.  A missing file is not an error: the defaults apply.
+    """
+    path = find_config_path()
+
+    data: object = {}
     if path.exists():
-        with open(path) as f:
-            data = yaml.safe_load(f) or {}
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                data = yaml.load(f, Loader=_ConfigLoader) or {}  # noqa: S506 - SafeLoader subclass
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            where = f" (line {mark.line + 1})" if mark else ""
+            raise ConfigError(path, [f"Not valid YAML{where}"]) from exc
+        except (OSError, UnicodeError) as exc:
+            raise ConfigError(path, [f"Cannot be read: {exc}"]) from exc
+    if not isinstance(data, dict):
+        raise ConfigError(path, ["The file must be a mapping of setting names to values"])
 
-    discovery = data.get("discovery", {})
+    problems: list[str] = _unknown_keys(data, _TOP_LEVEL_KEYS, "config")
+    defaults = Config()
 
-    # Parse CSR defaults
-    csr_raw = data.get("csr_defaults", {})
-    csr_defaults = CsrDefaults(
-        country=csr_raw.get("country", ""),
-        state=csr_raw.get("state", ""),
-        locality=csr_raw.get("locality", ""),
-        organization=csr_raw.get("organization", ""),
-        organizational_unit=csr_raw.get("organizational_unit", ""),
-        email=csr_raw.get("email", ""),
-    ) if csr_raw else CsrDefaults()
+    settings: dict[str, object] = {}
+    for fld in _PROFILE_SETTINGS:
+        value = _coerce(fld, data.get(fld, getattr(defaults, fld)))
+        if value is None:
+            value = getattr(defaults, fld)
+        problem = setting_problem(fld, value)
+        if problem:
+            problems.append(problem)
+            value = getattr(defaults, fld)
+        settings[fld] = value
+    if settings["web_port"] == settings["secure_web_port"]:
+        problems.append("web_port and secure_web_port must be different")
 
-    # Parse certificate config
-    cert_raw = data.get("certificates", {})
-    certificates = CertificateConfig(
-        cert_file=cert_raw.get("cert_file", ""),
-        intermediate_file=cert_raw.get("intermediate_file", ""),
-        root_ca_file=cert_raw.get("root_ca_file", ""),
-    ) if cert_raw else CertificateConfig()
+    discovery = _section(data, "discovery", problems)
+    csr_raw = _section(data, "csr_defaults", problems)
+    cert_raw = _section(data, "certificates", problems)
 
-    return Config(
-        timezone=str(data.get("timezone", "33")),
-        ntp_server=data.get("ntp_server", "pool.ntp.org"),
-        pubkey_file=data.get("pubkey_file", "~/.ssh/id_rsa.pub"),
-        firmware_dir=data.get("firmware_dir", "~/Downloads"),
-        web_port=int(data.get("web_port", 8080)),
-        secure_web_port=int(data.get("secure_web_port", 8443)),
-        user_login_attempts=int(data.get("user_login_attempts", 5)),
-        user_lockout_time=str(data.get("user_lockout_time", "1m")),
-        login_attempts=int(data.get("login_attempts", 20)),
-        lockout_time=str(data.get("lockout_time", "5m")),
-        fips_mode=str(data.get("fips_mode", "OFF")).upper(),
-        last_program_file=data.get("last_program_file", ""),
-        last_project_file=data.get("last_project_file", ""),
-        firmware_urls=_parse_firmware_urls(data.get("firmware_urls")),
-        firmware_server=data.get("firmware_server", ""),
-        install_firmware=data.get("install_firmware", False) is True,
+    csr_defaults = CsrDefaults(**{
+        key: _text(csr_raw, key, "", "csr_defaults.", problems)
+        for key in _SECTION_KEYS["csr_defaults"]
+    })
+    certificates = CertificateConfig(**{
+        key: _text(cert_raw, key, "", "certificates.", problems)
+        for key in _SECTION_KEYS["certificates"]
+    })
+
+    firmware_urls = data.get("firmware_urls")
+    if firmware_urls is not None and not isinstance(firmware_urls, dict):
+        problems.append("firmware_urls must be a mapping of model to URL")
+        firmware_urls = None
+
+    config = Config(
+        firmware_dir=_text(data, "firmware_dir", "~/Downloads", "", problems),
+        last_program_file=_text(data, "last_program_file", "", "", problems),
+        last_project_file=_text(data, "last_project_file", "", "", problems),
+        firmware_urls=_parse_firmware_urls(firmware_urls),
+        firmware_server=_text(data, "firmware_server", "", "", problems),
+        install_firmware=_flag(data, "install_firmware", False, problems),
         dns_servers=_parse_dns_servers(data.get("dns_servers")),
-        discovery_timeout=int(discovery.get("timeout", 5)),
-        discovery_broadcast_count=int(discovery.get("broadcast_count", 3)),
-        discovery_probe_timeout=max(
-            2.0, float(discovery.get("probe_timeout", 10.0))
-        ),
-        discovery_probe_workers=max(
-            1, int(discovery.get("probe_workers", 16))
-        ),
-        profiles=_parse_profiles(data.get("profiles")),
+        discovery_timeout=_number(discovery, "timeout", 5, int, 1,
+                                  "discovery.", problems),
+        discovery_broadcast_count=_number(discovery, "broadcast_count", 3, int, 1,
+                                          "discovery.", problems),
+        discovery_probe_timeout=_number(discovery, "probe_timeout", 10.0, float, 2.0,
+                                        "discovery.", problems),
+        discovery_probe_workers=_number(discovery, "probe_workers", 16, int, 1,
+                                        "discovery.", problems),
+        profiles=_parse_profiles(data.get("profiles"), problems),
         csr_defaults=csr_defaults,
         certificates=certificates,
-        default_username=data.get("default_username", ""),
-        ssh_key_auth=bool(data.get("ssh_key_auth", True)),
+        default_username=_text(data, "default_username", "", "", problems),
+        ssh_key_auth=_flag(data, "ssh_key_auth", True, problems),
+        **settings,  # type: ignore[arg-type]
     )
+    if problems:
+        raise ConfigError(path, problems)
+    return config
 
 
 def save_config(config: Config) -> Path:

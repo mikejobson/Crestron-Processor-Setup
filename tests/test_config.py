@@ -8,8 +8,15 @@ import pytest
 import yaml
 
 from crestron_setup import config as config_module
-from crestron_setup.config import load_config, save_config
-from crestron_setup.models import Config, Profile, SKIP, resolve_profile
+from crestron_setup.config import ConfigError, load_config, save_config, setting_problem
+from crestron_setup.models import (
+    SKIP,
+    Config,
+    Profile,
+    UnknownProfileError,
+    resolve_profile,
+    setting_warnings,
+)
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "config.example.yaml"
 
@@ -165,15 +172,193 @@ def test_firmware_install_is_off_by_default(isolated_config):
     assert load_config().install_firmware is False
 
 
-@pytest.mark.parametrize("value, expected", [
-    (True, True), (False, False), ("yes", False), ("true", False), (1, False),
-])
-def test_only_a_real_true_turns_firmware_install_on(isolated_config, value, expected):
+@pytest.mark.parametrize("value", [True, False])
+def test_firmware_install_follows_the_config(isolated_config, value):
     _write(isolated_config, {"install_firmware": value})
-    assert load_config().install_firmware is expected
+    assert load_config().install_firmware is value
+
+
+@pytest.mark.parametrize("value", ["yes", "true", 1])
+def test_only_a_real_true_or_false_is_accepted_for_firmware_install(isolated_config, value):
+    _write(isolated_config, {"install_firmware": value})
+    with pytest.raises(ConfigError, match="install_firmware must be true or false"):
+        load_config()
 
 
 def test_firmware_install_survives_a_save(isolated_config):
     save_config(Config(install_firmware=True))
     saved = yaml.safe_load((isolated_config / "saved" / "config.yaml").read_text())
     assert saved["install_firmware"] is True
+
+
+# ── values are read as they were typed ───────────────────────────────────── #
+
+
+def _raw(tmp_path: Path, text: str) -> None:
+    (tmp_path / "config.yaml").write_text(text)
+
+
+def problems_of(tmp_path: Path, text: str) -> list[str]:
+    _raw(tmp_path, text)
+    with pytest.raises(ConfigError) as excinfo:
+        load_config()
+    return excinfo.value.problems
+
+
+@pytest.mark.parametrize("written, expected", [
+    ("OFF", "OFF"), ("off", "OFF"), ("ON", "ON"), ('"OFF"', "OFF"),
+])
+def test_an_unquoted_fips_mode_is_text_not_a_boolean(isolated_config, written, expected):
+    _raw(isolated_config, f"fips_mode: {written}\n")
+    assert load_config().fips_mode == expected
+
+
+def test_fips_off_in_a_profile_is_a_value_not_a_skip(isolated_config):
+    """YAML read `fips_mode: OFF` as false, which here means "do not send"."""
+    _raw(isolated_config, "profiles:\n  rack:\n    fips_mode: OFF\n")
+    assert load_config().profiles["rack"].fips_mode == "OFF"
+
+
+def test_false_in_a_profile_still_means_skip(isolated_config):
+    _raw(isolated_config, "profiles:\n  panel:\n    fips_mode: false\n    web_port: false\n")
+    profile = load_config().profiles["panel"]
+    assert profile.fips_mode is SKIP and profile.web_port is SKIP
+
+
+@pytest.mark.parametrize("written, expected", [
+    ("033", "033"), ("33", "33"), ('"004"', "004"), ("010", "010"),
+])
+def test_a_timezone_with_a_leading_zero_is_not_read_as_octal(isolated_config, written, expected):
+    _raw(isolated_config, f"timezone: {written}\n")
+    assert load_config().timezone == expected
+
+
+def test_a_lockout_time_keeps_its_unit(isolated_config):
+    _raw(isolated_config, "lockout_time: 5m\nuser_lockout_time: 0\n")
+    config = load_config()
+    assert (config.lockout_time, config.user_lockout_time) == ("5m", "0")
+
+
+def test_a_port_written_in_quotes_is_still_a_number(isolated_config):
+    _raw(isolated_config, 'web_port: "8081"\n')
+    assert load_config().web_port == 8081
+
+
+# ── a config that cannot be understood is refused ────────────────────────── #
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("secure_webport: 8443\n", "unknown setting 'secure_webport' — did you mean 'secure_web_port'"),
+    ("web_port: eighty\n", "web_port must be a whole number"),
+    ("web_port: 70000\n", "between 1 and 65535"),
+    ("web_port: 8443\nsecure_web_port: 8443\n", "must be different"),
+    ("fips_mode: maybe\n", "fips_mode must be ON or OFF"),
+    ("fips_mode: false\n", "fips_mode must be text"),
+    ("timezone: GMT\n", "timezone must be a timezone number"),
+    ("ntp_server: \"pool.ntp.org extra\"\n", "ntp_server must be a host name"),
+    ("lockout_time: forever\n", "lockout_time must be a number of minutes or hours"),
+    ("login_attempts: lots\n", "login_attempts must be a whole number"),
+    ("ssh_key_auth: sometimes\n", "ssh_key_auth must be true or false"),
+    ("discovery:\n  timeout: soon\n", "discovery.timeout must be a number"),
+    ("discovery:\n  timout: 5\n", "unknown setting 'timout'"),
+    ("profiles:\n  p:\n    fips: OFF\n", "profile 'p': unknown setting 'fips'"),
+    ("profiles:\n  p:\n    web_port: off\n", "profile 'p': web_port must be a whole number"),
+    ("profiles:\n  p:\n    web_port: true\n", "cannot be 'true'"),
+    ("profiles:\n  p:\n    models: 5\n", "models must be a list"),
+    ("profiles:\n  p:\n    extra_commands:\n      - \"A\\rREBOOT\"\n", "must be one non-empty line"),
+    ("profiles:\n  p: nope\n", "must be a mapping of settings"),
+    ("- a\n- b\n", "must be a mapping"),
+    ("timezone: [unclosed\n", "Not valid YAML"),
+])
+def test_unusable_configs_are_refused_with_a_reason(isolated_config, text, expected):
+    found = problems_of(isolated_config, text)
+    assert any(expected in p for p in found), found
+
+
+def test_every_problem_is_listed_at_once(isolated_config):
+    found = problems_of(isolated_config, "web_port: x\nfips_mode: maybe\nbogus: 1\n")
+    assert len(found) == 3
+
+
+def test_the_shipped_example_and_a_saved_config_still_load(isolated_config):
+    (isolated_config / "config.yaml").write_text(EXAMPLE.read_text())
+    loaded = load_config()
+    saved_path = save_config(loaded)
+    (isolated_config / "config.yaml").write_text(saved_path.read_text())
+    assert load_config() == loaded
+
+
+def test_text_that_looks_like_a_number_survives_a_save(isolated_config):
+    config = Config(timezone="033", fips_mode="OFF", lockout_time="0")
+    config.profiles["rack"] = Profile(fips_mode="ON", timezone="004")
+    path = save_config(config)
+    (isolated_config / "config.yaml").write_text(path.read_text())
+    loaded = load_config()
+    assert (loaded.timezone, loaded.fips_mode, loaded.lockout_time) == ("033", "OFF", "0")
+    assert loaded.profiles["rack"].fips_mode == "ON"
+    assert loaded.profiles["rack"].timezone == "004"
+
+
+def test_setting_problem_is_usable_on_its_own():
+    assert setting_problem("web_port", 8080) is None
+    assert setting_problem("user_lockout_time", "-1") is None
+    assert setting_problem("lockout_time", "1h") is None
+    assert setting_problem("web_port", True)
+
+
+# ── profiles fail closed ─────────────────────────────────────────────────── #
+
+
+def test_an_unknown_profile_is_an_error_not_the_defaults():
+    config = Config()
+    config.profiles["touch-panels"] = Profile(fips_mode=SKIP)
+    with pytest.raises(UnknownProfileError, match="touch-panel"):
+        resolve_profile("touch-panel", config)
+
+
+@pytest.mark.parametrize("name", [None, "", "default"])
+def test_no_profile_means_the_defaults(name):
+    resolved = resolve_profile(name, Config())
+    assert resolved.name == "default" and resolved.skipped == set()
+
+
+def test_a_profile_called_default_is_used_if_defined():
+    config = Config()
+    config.profiles["default"] = Profile(web_port=81)
+    assert resolve_profile("default", config).config.web_port == 81
+
+
+def test_provisioning_refuses_an_unknown_profile_before_contact(monkeypatch):
+    from crestron_setup import provisioning
+    from crestron_setup.models import Device
+
+    def touched(*a, **k):
+        raise AssertionError("the device was contacted")
+
+    for name in ("_login_state", "CrestronSSH", "sftp_upload", "_resolve_pubkey"):
+        monkeypatch.setattr(provisioning, name, touched)
+    success, tracker, results = provisioning.provision_device(
+        Device(ip="10.0.0.5"), "admin", "pw", Config(), None,
+        headless=True, profile_name="touch-panel")
+    assert not success
+    assert tracker.statuses[0] == "fail" and "nothing was sent" in tracker.details[0]
+    assert "profile_error" in results
+
+
+# ── warnings ─────────────────────────────────────────────────────────────── #
+
+
+def test_fips_on_is_flagged_as_undocumented():
+    config = Config(fips_mode="OFF")
+    config.profiles["secure"] = Profile(fips_mode="ON")
+    (warning,) = setting_warnings(config)
+    assert "profile 'secure'" in warning and "FIPSMODE OFF" in warning
+
+
+def test_unlimited_login_attempts_are_flagged():
+    warnings = setting_warnings(Config(login_attempts=0))
+    assert any("unlimited console login attempts" in w for w in warnings)
+
+
+def test_the_default_config_has_no_warnings():
+    assert setting_warnings(Config()) == []

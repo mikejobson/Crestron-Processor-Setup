@@ -33,6 +33,7 @@ from .models import (
     Device,
     NetworkConfig,
     ResolvedProfile,
+    UnknownProfileError,
     resolve_profile,
     validate_network,
 )
@@ -283,7 +284,20 @@ def provision_device(
     if profile_name:
         results["profile"] = profile_name
 
-    resolved = resolve_profile(profile_name, config)
+    try:
+        resolved = resolve_profile(profile_name, config)
+    except UnknownProfileError as exc:
+        # Never fall back to the defaults: the profile was there to keep
+        # some of them off this device.
+        tracker.fail(0, f"{exc} — nothing was sent")
+        results["profile_error"] = str(exc)
+        if headless:
+            return False, tracker, results
+        _clear()
+        console.print(Panel(tracker.render_static(), border_style="red",
+                            title="[bold red]Not started[/bold red]", padding=(1, 2)))
+        console.print(f"[red][FAIL][/red] {escape(str(exc))}")
+        return False
     if skip_firmware is None:
         skip_firmware = not config.install_firmware
 
@@ -1015,6 +1029,13 @@ def _show_dry_run_results(
         )
     )
     console.print()
+    fips_sent = not (resolved and "fips_mode" in resolved.skipped)
+    if fips_sent and str(config.fips_mode).upper() == "ON":
+        console.print(
+            "[yellow][WARN][/yellow] This run would send FIPSMODE ON. The device "
+            "command reference documents only FIPSMODE OFF (and RESTORE to enable "
+            "FIPS mode); if the device rejects it, the run fails at Configure.\n"
+        )
 
     # Device info
     info = Table.grid(padding=(0, 2))
