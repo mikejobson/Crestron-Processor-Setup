@@ -37,6 +37,7 @@ from .models import (
     validate_network,
 )
 from .ssh import (
+    _port_open,
     CrestronError,
     CommandError,
     ConnectionLost,
@@ -557,66 +558,19 @@ def _run_provisioning_inner(
             live.update(tracker)
 
             try:
-                with CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth) as ssh:
-                    ssh.channel.sendall(b"REBOOT\r")  # type: ignore[union-attr]
-                    time.sleep(1)
-            except Exception:
-                pass  # Connection drops immediately
-
-            tracker.details[4] = "Waiting for processor to go offline…"
-            live.update(tracker)
-            min_wait = 30
-            for sec in range(min_wait):
-                tracker.details[4] = f"Rebooting… {min_wait - sec}s before first check"
-                time.sleep(1)
-
-            reboot_timeout = 300
-            poll_interval = 5
-            elapsed = 0
-            came_back = False
-            refused = False
-            next_ping_at = 0  # ping immediately on first iteration
-            ping_ok = False
-
-            while elapsed < reboot_timeout:
-                tracker.details[4] = (
-                    f"Ping OK — checking SSH… {elapsed}s"
-                    if ping_ok
-                    else f"Waiting for response… {elapsed}s"
-                )
-
-                if elapsed >= next_ping_at:
-                    ping_ok = _ping(host)
-                    if ping_ok:
-                        with _quiet_ssh():
-                            login = _login_state(
-                                host, username, password,
-                                use_key_auth=config.ssh_key_auth)
-                        if login == LOGIN_OK:
-                            came_back = True
-                            break
-                        if login == LOGIN_REFUSED:
-                            # Polling a refused login is how an account
-                            # gets locked out.  Stop at the first one.
-                            refused = True
-                            break
-                    next_ping_at = elapsed + poll_interval
-
-                time.sleep(1)
-                elapsed += 1
-
-            if came_back:
-                tracker.ok(4, f"Back online after {elapsed}s")
-            elif refused:
-                tracker.fail(4, "Back online, but " + _login_failure(
-                    LOGIN_REFUSED, username))
+                with _quiet_ssh():
+                    _send_restart_command(host, username, password, "REBOOT",
+                                          use_key_auth=config.ssh_key_auth)
+            except Exception as e:
+                # Not sent means not rebooting: waiting would only end in a
+                # misleading "back online".
+                tracker.fail(4, f"Reboot not sent: {e}")
                 live.update(tracker)
                 time.sleep(2)
                 return False
-            else:
-                tracker.fail(4, f"Timed out after {reboot_timeout}s")
-                live.update(tracker)
-                time.sleep(2)
+
+            if not _await_restart(host, username, password, tracker, 4, live,
+                                  use_key_auth=config.ssh_key_auth):
                 return False
             live.update(tracker)
 
@@ -1259,139 +1213,204 @@ def _run_restore(
     with live_cm as live:
 
         # ── Phase 1: Initialize ────────────────────────────────────────
-        tracker.start(0, "Connecting…")
+        tracker.start(0, "Sending initialize command…")
         live.update(tracker)
 
         try:
             with _quiet_ssh():
-                with CrestronSSH(host, username, password, use_key_auth=use_key_auth) as ssh:
-                    tracker.details[0] = "Sending initialize command…"
-                    live.update(tracker)
-                    ssh.channel.sendall(b"initialize -y\r")  # type: ignore[union-attr]
-                    time.sleep(2)
+                _send_restart_command(host, username, password, "INITIALIZE -y",
+                                      use_key_auth=use_key_auth, timeout=30)
         except Exception as e:
             tracker.fail(0, str(e))
             live.update(tracker)
             time.sleep(2)
             return False
 
-        tracker.ok(0, "Initialize command sent")
+        tracker.ok(0, "Initialize command accepted")
         live.update(tracker)
 
         # ── Phase 2: Reboot (1 of 2) ──────────────────────────────────
         tracker.start(1, "Waiting for processor to go offline…")
         live.update(tracker)
 
-        if not _wait_for_reboot(host, username, password, tracker, 1, live,
-                                use_key_auth=use_key_auth):
+        # Whether INITIALIZE restarts the device by itself differs between
+        # models, so going offline is watched for but not demanded here.
+        if not _await_restart(host, username, password, tracker, 1, live,
+                              use_key_auth=use_key_auth, must_go_down=False,
+                              down_timeout=INITIALIZE_SETTLE_TIMEOUT):
             return False
 
         # ── Phase 3: Restore ──────────────────────────────────────────
-        tracker.start(2, "Connecting…")
+        tracker.start(2, "Sending restore command…")
         live.update(tracker)
 
         try:
             with _quiet_ssh():
-                with CrestronSSH(host, username, password, use_key_auth=use_key_auth) as ssh:
-                    tracker.details[2] = "Sending restore command…"
-                    live.update(tracker)
-                    ssh.channel.sendall(b"restore -y\r")  # type: ignore[union-attr]
-                    time.sleep(2)
+                _send_restart_command(host, username, password, "RESTORE -y",
+                                      use_key_auth=use_key_auth, timeout=30)
         except Exception as e:
             tracker.fail(2, str(e))
             live.update(tracker)
             time.sleep(2)
             return False
 
-        tracker.ok(2, "Restore command sent")
+        tracker.ok(2, "Restore command accepted")
         live.update(tracker)
 
         # ── Phase 4: Reboot (2 of 2) ──────────────────────────────────
         tracker.start(3, "Waiting for processor to go offline…")
         live.update(tracker)
 
-        if not _wait_for_reboot(host, username, password, tracker, 3, live,
-                                ping_only=True, use_key_auth=use_key_auth):
+        # The account is gone after a restore, so the device is not logged
+        # into; it only has to answer again.
+        if not _await_restart(host, username, password, tracker, 3, live,
+                              use_key_auth=use_key_auth, login=False):
             return False
+
+        # "Restored" is a claim about the device, so check it: a factory
+        # device asks for a new account.  Anything else means the restore
+        # did not take, and the old configuration may still be on it.
+        tracker.start(3, "Confirming factory state…")
+        live.update(tracker)
+        with _quiet_ssh():
+            factory = CrestronFirstBoot.check_first_boot(host)
+        if not factory:
+            tracker.fail(3, "Back online but not in first-boot state — the "
+                            "restore is not confirmed. Check the device")
+            live.update(tracker)
+            time.sleep(2)
+            return False
+        tracker.ok(3, "Back online in first-boot state")
+        live.update(tracker)
 
         time.sleep(1)
 
     return all(s in ("ok", "skip") for s in tracker.statuses)
 
 
-def _wait_for_reboot(
+# How long a device may keep answering after being told to restart before
+# the restart is declared not to have happened, how long it then has to
+# come back, and how often it is asked.
+RESTART_DOWN_TIMEOUT = 120
+RESTART_UP_TIMEOUT = 300
+RESTART_POLL_INTERVAL = 3
+INITIALIZE_SETTLE_TIMEOUT = 45
+
+
+def _clock() -> float:
+    return time.monotonic()
+
+
+def _is_up(host: str) -> bool:
+    """True if the device accepts a TCP connection on its SSH port.
+
+    A TCP probe rather than a ping: it works where ICMP is filtered and it
+    costs no login.
+    """
+    return _port_open(host, 22, timeout=2.0)
+
+
+def _send_restart_command(host: str, username: str, password: str,
+                          command: str, use_key_auth: bool = False,
+                          timeout: int = 15) -> None:
+    """Send a command that restarts the device, and know it was taken.
+
+    The session ending, or no prompt coming back, is the device going
+    down.  Failing to connect, or an error reply, raises: the caller must
+    not then wait for a restart that is not coming.
+    """
+    with CrestronSSH(host, username, password, use_key_auth=use_key_auth) as ssh:
+        try:
+            reply = ssh.send_command(command, timeout=timeout)
+        except (PromptTimeout, ConnectionLost, OSError):
+            return
+        if reply_error(reply):
+            raise CommandError(command, reply)
+
+
+def _await_restart(
     host: str,
     username: str,
     password: str,
     tracker: _StepTracker,
     phase: int,
-    live: Live,
-    ping_only: bool = False,
+    live: Live | _NullLive,
     use_key_auth: bool = False,
+    must_go_down: bool = True,
+    login: bool = True,
+    down_timeout: float | None = None,
 ) -> bool:
-    """Wait for a device to reboot and come back online.
+    """Wait for a device to go offline and come back.
 
-    If ping_only is True, only wait for ping (device will be factory-reset
-    so SSH credentials may no longer work).
+    A restart is only reported once the device has been seen to stop
+    answering and then answer again.  Without the first half, a device
+    that ignored the command, or was polled before it had begun shutting
+    down, reads as "back online" and the next step runs into a device
+    that is halfway through a restart.
+
+    ``must_go_down=False`` watches for the device to go offline but does
+    not fail if it never does.  ``login=False`` accepts an open SSH port
+    as "back" (used after a factory restore, when the account is gone).
     """
-    min_wait = 30
-    for sec in range(min_wait):
-        tracker.details[phase] = f"Rebooting… {min_wait - sec}s before first check"
+    started = _clock()
+    down_limit = RESTART_DOWN_TIMEOUT if down_timeout is None else down_timeout
+    went_down = False
+    while _clock() - started < down_limit:
+        # Two misses in a row, so one dropped packet is not a restart.
+        if not _is_up(host):
+            time.sleep(1)
+            if not _is_up(host):
+                went_down = True
+                break
+        tracker.details[phase] = (
+            f"Waiting for it to go offline… {int(_clock() - started)}s")
         live.update(tracker)
         time.sleep(1)
 
-    reboot_timeout = 300
-    poll_interval = 5
-    elapsed = 0
-    came_back = False
-    next_ping_at = 0
-    ping_ok = False
-
-    while elapsed < reboot_timeout:
-        if ping_only:
-            tracker.details[phase] = (
-                "Ping OK — device online" if ping_ok
-                else f"Waiting for response… {elapsed}s"
-            )
-        else:
-            tracker.details[phase] = (
-                f"Ping OK — checking SSH… {elapsed}s" if ping_ok
-                else f"Waiting for response… {elapsed}s"
-            )
-
-        if elapsed >= next_ping_at:
-            ping_ok = _ping(host)
-            if ping_ok:
-                if ping_only:
-                    came_back = True
-                    break
-                with _quiet_ssh():
-                    login = _login_state(host, username, password,
-                                         use_key_auth=use_key_auth)
-                if login == LOGIN_OK:
-                    came_back = True
-                    break
-                if login == LOGIN_REFUSED:
-                    tracker.fail(phase, "Back online, but " + _login_failure(
-                        LOGIN_REFUSED, username))
-                    live.update(tracker)
-                    time.sleep(2)
-                    return False
-            next_ping_at = elapsed + poll_interval
-
-        live.update(tracker)
-        time.sleep(1)
-        elapsed += 1
-
-    if came_back:
-        tracker.ok(phase, f"Back online after {elapsed}s")
-    else:
-        tracker.fail(phase, f"Timed out after {reboot_timeout}s")
+    if not went_down and must_go_down:
+        tracker.fail(phase, f"Still answering after {int(down_limit)}s — "
+                            "it did not restart")
         live.update(tracker)
         time.sleep(2)
         return False
+
+    offline_at = _clock()
+    while _clock() - offline_at < RESTART_UP_TIMEOUT:
+        waited = int(_clock() - started)
+        if _is_up(host):
+            if not login:
+                tracker.ok(phase, f"Back online after {waited}s")
+                live.update(tracker)
+                return True
+            tracker.details[phase] = f"Answering — checking login… {waited}s"
+            live.update(tracker)
+            with _quiet_ssh():
+                state = _login_state(host, username, password,
+                                     use_key_auth=use_key_auth)
+            if state == LOGIN_OK:
+                detail = f"Back online after {int(_clock() - started)}s"
+                if not went_down:
+                    detail += " (did not go offline)"
+                tracker.ok(phase, detail)
+                live.update(tracker)
+                return True
+            if state == LOGIN_REFUSED:
+                # Polling a refused login is how an account gets locked
+                # out.  Stop at the first one.
+                tracker.fail(phase, "Back online, but " + _login_failure(
+                    LOGIN_REFUSED, username))
+                live.update(tracker)
+                time.sleep(2)
+                return False
+        else:
+            tracker.details[phase] = f"Offline — waiting for it to return… {waited}s"
+            live.update(tracker)
+        time.sleep(RESTART_POLL_INTERVAL)
+
+    tracker.fail(phase, f"Did not come back at {host} within {RESTART_UP_TIMEOUT}s")
     live.update(tracker)
-    return True
+    time.sleep(2)
+    return False
 
 
 def _show_restore_results(
@@ -1421,8 +1440,14 @@ def _show_restore_results(
     console.print()
 
     if success:
-        console.print(f"[green][OK][/green] {host} has been restored to factory defaults.")
-        console.print("[dim]The device is now in first-boot mode.[/dim]")
+        console.print(f"[green][OK][/green] {escape(host)} has been restored to factory defaults.")
+        console.print("[dim]Confirmed: the device is asking for a new account.[/dim]")
+    else:
+        console.print(
+            "[yellow][WARN][/yellow] Do not assume the device was erased. A restored "
+            "device returns to DHCP and may have a new address — run discovery "
+            "to find it, then check that it asks for a new account."
+        )
     console.print()
 
 
