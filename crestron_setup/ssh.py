@@ -747,6 +747,28 @@ def sftp_upload(host: str, username: str, password: str,
         client.close()
 
 
+def sftp_remove(host: str, username: str, password: str, remote_path: str,
+                use_key_auth: bool = False) -> bool:
+    """Delete one file from the processor.  True if it is gone afterwards."""
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        _connect_client(client, host, username, password,
+                        use_key_auth=use_key_auth)
+        sftp = client.open_sftp()
+        try:
+            sftp.remove(remote_path)
+        except FileNotFoundError:
+            pass  # already gone, e.g. consumed by the command that used it
+        finally:
+            sftp.close()
+        return True
+    except Exception:
+        return False
+    finally:
+        client.close()
+
+
 def probe_login(host: str, username: str, password: str,
                 timeout: int = 5,
                 use_key_auth: bool = False) -> str:

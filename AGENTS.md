@@ -14,6 +14,8 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
   - `ssh.py` — SSH/SFTP via paramiko (`invoke_shell()` + prompt detection)
   - `provisioning.py` — 5-phase setup logic (port of `setup_processor.sh`)
   - `firmware.py` — Firmware download, version comparison, local file discovery
+  - `certificates.py` — Certificate install (`install_certificate()`), shared by the single and bulk flows
+  - `batch.py` — Batch device-list loading and validation
   - `config.py` — YAML config loading/saving with platform-aware paths
   - `models.py` — Data classes (`Device`, `Config`, `FirmwareSource`)
   - `__main__.py` — Entry point for `python -m crestron_setup`
@@ -75,6 +77,7 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 - Firmware is never pushed implicitly. Do not add a path that installs firmware without the operator opting in, on a device whose version was not read over a working login, or from a file that has not passed `firmware_file_problem()`. File names from a server go through `safe_firmware_name()`.
 - Network settings go through `models.validate_network()` before the device is contacted, and `provisioning.network_commands()` is the only place the command list is built (dry run and real run share it). A static address is reported as set only after `_await_login()` gets an answer on it; an address that already answers a ping is refused.
 - A restart is sent with `provisioning._send_restart_command()` and waited for with `_await_restart()`, which requires the device to be seen offline and then back. Never report a reboot from a fixed sleep, and never swallow a failure to send the command. A factory restore is confirmed by `check_first_boot()` being true afterwards. Tests fake time by patching `provisioning._clock` and `time.sleep`.
+- Certificates go through `certificates.install_certificate()`. `SSL CA` is sent only after the WEBSERVER add was accepted; certificate replies are judged with `reply_problem()` because they do not all say `ERROR`. File names and the key password become words of a console command, so `plan_problems()` refuses any that would split or extend it.
 - Never check first-boot state in a serial loop over discovered devices — use `CrestronFirstBoot.check_first_boot_batch` (or `cli._check_first_boot_states`), which fans out across a thread pool with a per-device time budget.
 
 ## Testing
