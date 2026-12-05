@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 
 import httpx
@@ -200,16 +201,25 @@ def test_batch_survives_a_worker_exception(monkeypatch):
 
 def test_batch_is_bounded_by_an_overall_deadline(monkeypatch):
     """A wedged host is reported False instead of hanging the batch."""
-    monkeypatch.setattr(
-        CrestronFirstBoot, "check_first_boot",
-        staticmethod(lambda host, budget=1.0, web_ports=():
-                     time.sleep(60) if host == "wedged" else False),
-    )
+    # The wedged probe waits on an event the test releases at the end.  A
+    # plain sleep(60) left its thread running after the test, and Python
+    # waited for it before exiting: every test run took a minute longer.
+    release = threading.Event()
+
+    def probe(host, budget=1.0, web_ports=()):
+        if host == "wedged":
+            release.wait(60)
+        return False
+
+    monkeypatch.setattr(CrestronFirstBoot, "check_first_boot", staticmethod(probe))
 
     start = time.monotonic()
-    results = CrestronFirstBoot.check_first_boot_batch(
-        ["ok", "wedged"], budget=1.0, max_workers=2)
-    elapsed = time.monotonic() - start
+    try:
+        results = CrestronFirstBoot.check_first_boot_batch(
+            ["ok", "wedged"], budget=1.0, max_workers=2)
+        elapsed = time.monotonic() - start
+    finally:
+        release.set()
 
     assert results == {"ok": False, "wedged": False}
     assert elapsed < 20.0, f"batch took {elapsed:.1f}s — deadline did not fire"
