@@ -29,7 +29,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
-from . import hostkeys
+from . import accounts, hostkeys
 from .certificates import (
     CertificatePlan,
     CertificateResult,
@@ -3250,64 +3250,12 @@ def _flow_ip_table(config: Config, host: str | None = None,
 # --------------------------------------------------------------------------- #
 
 
-# Standard Crestron access levels (display names) and their group names.
-# LISTUSERS shows singular access levels; ADDUSERTOGROUP needs plural group names.
-ACCESS_LEVELS = ["Administrator", "Programmer", "Operator", "User", "Connect"]
-_LEVEL_TO_GROUP = {
-    "Administrator": "Administrators",
-    "Programmer": "Programmers",
-    "Operator": "Operators",
-    "User": "Users",
-    "Connect": "Connections",
-}
-
-
-@dataclass
-class _UserInfo:
-    """Parsed row from LISTUSERS pipe-delimited table."""
-    username: str
-    access_level: str
-    groups: str
-
-
-def _parse_listusers(raw: str) -> list[_UserInfo]:
-    """Parse LISTUSERS pipe-delimited table output.
-
-    Expected format:
-        TableStart: [ User List ]
-        User                 | Access Level         | Groups
-        ---------------------+----------------------+---------------------
-        admin                | Administrator        | Administrators
-        mike                 | None                 |
-    """
-    users: list[_UserInfo] = []
-    in_data = False
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        # Separator line marks the start of data rows
-        if stripped.startswith("---") and "+" in stripped:
-            in_data = True
-            continue
-        if not in_data:
-            continue
-        if "|" not in stripped:
-            continue
-        parts = [p.strip() for p in stripped.split("|")]
-        if len(parts) < 2:
-            continue
-        username = parts[0]
-        if not username:
-            continue
-        access_level = parts[1] if len(parts) > 1 else ""
-        groups = parts[2] if len(parts) > 2 else ""
-        users.append(_UserInfo(
-            username=username,
-            access_level=access_level if access_level.lower() != "none" else "",
-            groups=groups,
-        ))
-    return users
+# The rules for changing accounts live in accounts.py; these names are kept
+# for the code and tests that knew them here.
+ACCESS_LEVELS = accounts.ACCESS_LEVELS
+_LEVEL_TO_GROUP = accounts.LEVEL_TO_GROUP
+_UserInfo = accounts.UserInfo
+_parse_listusers = accounts.parse_listusers
 
 
 def _list_users_from_device(ssh: "CrestronSSH") -> list[_UserInfo]:
@@ -3383,10 +3331,19 @@ def _activate_new_account(host: str, username: str, password: str) -> None:
             output2 = _read_until(
                 channel, [b"Verify", b"verify", b"Password:", b">"], timeout=10,
             )
+            result = output2
             if b"verify" in output2.lower():
                 channel.sendall(password.encode() + b"\r")
-                _read_until(channel, [b">", b"successfully"], timeout=10)
-            console.print("[green][OK][/green] Account activated.")
+                result = _read_until(channel, [b">", b"successfully"], timeout=10)
+            text = result.decode("utf-8", errors="replace")
+            confirmed = b">" in result or b"successfully" in result.lower()
+            if accounts.reply_problem(text) or not confirmed:
+                console.print(
+                    f"[yellow][WARN][/yellow] The device did not confirm the "
+                    f"password for '{escape(username)}'; its first login may "
+                    "ask for a new one.")
+            else:
+                console.print("[green][OK][/green] Account activated.")
         else:
             # No expired-password prompt — already active
             console.print("[green][OK][/green] Account already active.")
@@ -3398,25 +3355,59 @@ def _activate_new_account(host: str, username: str, password: str) -> None:
         client.close()
 
 
+def _account_reply_ok(resp: str, done: str) -> bool:
+    """Print the outcome of an account command.  True if it was accepted."""
+    problem = accounts.reply_problem(resp)
+    if problem:
+        console.print(f"[red][FAIL][/red] {escape(problem)}")
+        return False
+    console.print(f"[green][OK][/green] {escape(done)}")
+    return True
+
+
+def _ask_new_password(prompt: str = "Password:") -> str | None:
+    """Ask for a password twice.  None if it cannot be used or was cancelled."""
+    password = questionary.password(prompt).ask()
+    if not password:
+        return None
+    problem = accounts.password_problem(password)
+    if problem:
+        console.print(f"[red][FAIL][/red] {escape(problem)}.")
+        return None
+    confirm_pw = questionary.password("Confirm password:").ask()
+    if password != confirm_pw:
+        console.print("[red][FAIL][/red] Passwords do not match.")
+        return None
+    return password
+
+
 def _account_create_user(ssh: "CrestronSSH") -> None:
     """Create a new user account."""
     username = questionary.text("Username:").ask()
     if not username:
         return
-
-    password = questionary.password("Password:").ask()
-    if not password:
+    username = username.strip()
+    problem = accounts.name_problem(username)
+    if problem:
+        console.print(f"[red][FAIL][/red] {escape(problem)}. Nothing was sent.")
         return
-    confirm_pw = questionary.password("Confirm password:").ask()
-    if password != confirm_pw:
-        console.print("[red][FAIL][/red] Passwords do not match.")
+    if accounts.find_user(_list_users_from_device(ssh), username):
+        console.print(f"[red][FAIL][/red] '{escape(username)}' already exists. "
+                      "Nothing was sent.")
+        return
+
+    password = _ask_new_password()
+    if not password:
         return
 
     resp = ssh.send_command(f"ADDUSER -N:{username} -P:{password}", timeout=10)
-    if "error" in resp.lower():
-        console.print(f"[red][FAIL][/red] {escape(resp.strip())}")
+    if not _account_reply_ok(resp, f"User '{username}' created."):
         return
-    console.print(f"[green][OK][/green] User '{username}' created.")
+    if not accounts.find_user(_list_users_from_device(ssh), username):
+        console.print(
+            f"[yellow][WARN][/yellow] The device accepted the command but does "
+            f"not list '{escape(username)}'. Check with List Users before relying "
+            "on this account.")
 
     # Offer to set access level
     level = questionary.select(
@@ -3436,8 +3427,11 @@ def _account_create_user(ssh: "CrestronSSH") -> None:
         resp = ssh.send_command(
             f"ADDUSERTOGROUP -N:{username} -G:{group}", timeout=10,
         )
-        if "error" in resp.lower():
-            console.print(f"[yellow][WARN][/yellow] Group assignment: {escape(resp.strip())}")
+        problem = accounts.reply_problem(resp)
+        if problem:
+            console.print(
+                f"[yellow][WARN][/yellow] '{escape(username)}' exists but has no "
+                f"access level — adding it to '{group}' failed: {escape(problem)}")
         else:
             console.print(f"[green][OK][/green] Added to '{group}' group.")
 
@@ -3447,8 +3441,16 @@ def _account_create_user(ssh: "CrestronSSH") -> None:
     _activate_new_account(ssh.host, username, password)
 
 
-def _account_delete_user(ssh: "CrestronSSH") -> None:
-    """Delete a user account."""
+def _warn_if_admins_unknown(users: list) -> None:
+    if accounts.cannot_see_admins(users):
+        console.print(
+            "[yellow][WARN][/yellow] The device's user list does not show who "
+            "its administrators are, so this tool cannot check that one will "
+            "be left. Make sure of it yourself before going on.")
+
+
+def _account_delete_user(ssh: "CrestronSSH", me: str = "") -> None:
+    """Delete a user account — never your own, never the last administrator."""
     with console.status("Reading users…", spinner="dots"):
         users = _list_users_from_device(ssh)
     if not users:
@@ -3460,6 +3462,12 @@ def _account_delete_user(ssh: "CrestronSSH") -> None:
     if not username:
         return
 
+    problem = accounts.delete_problem(users, username, me)
+    if problem:
+        console.print(f"[red][FAIL][/red] {escape(problem)}. Nothing was sent.")
+        return
+    _warn_if_admins_unknown(users)
+
     confirm = questionary.confirm(
         f"Delete user '{username}'? This cannot be undone.", default=False,
     ).ask()
@@ -3467,14 +3475,21 @@ def _account_delete_user(ssh: "CrestronSSH") -> None:
         return
 
     resp = ssh.send_command(f"DELETEUSER {username} /Y", timeout=10)
-    if "error" in resp.lower():
-        console.print(f"[red][FAIL][/red] {escape(resp.strip())}")
-    else:
-        console.print(f"[green][OK][/green] User '{username}' deleted.")
+    if not _account_reply_ok(resp, f"User '{username}' deleted."):
+        return
+    if accounts.find_user(_list_users_from_device(ssh), username):
+        console.print(
+            f"[red][FAIL][/red] The device did not report an error, but "
+            f"'{escape(username)}' is still listed. It was not deleted.")
 
 
-def _account_change_level(ssh: "CrestronSSH") -> None:
-    """Change a user's access level (group membership)."""
+def _account_change_level(ssh: "CrestronSSH", me: str = "") -> None:
+    """Change a user's access level (group membership).
+
+    The user is added to the new group before being taken out of the old
+    one, so a failure part-way leaves them with the access they had rather
+    than with none.
+    """
     with console.status("Reading users…", spinner="dots"):
         users = _list_users_from_device(ssh)
 
@@ -3492,10 +3507,6 @@ def _account_change_level(ssh: "CrestronSSH") -> None:
     if not selected:
         return
 
-    current_level = selected.access_level
-    # Parse current groups into a list for removal
-    current_group_list = [g.strip() for g in selected.groups.split(",") if g.strip()] if selected.groups else []
-
     new_level = questionary.select(
         f"New access level for '{selected.username}':",
         choices=[questionary.Choice(lvl, value=lvl) for lvl in ACCESS_LEVELS],
@@ -3503,64 +3514,90 @@ def _account_change_level(ssh: "CrestronSSH") -> None:
     if not new_level:
         return
 
-    if new_level == current_level:
+    if new_level == selected.access_level:
         console.print(f"[dim]Already '{new_level}' — no change.[/dim]")
         return
 
-    # Remove from current access-level groups
-    for group in current_group_list:
-        # Match both singular and plural group names
-        group_lower = group.lower()
-        is_access_group = any(
-            group_lower == lvl.lower() or group_lower == g.lower()
-            for lvl, g in _LEVEL_TO_GROUP.items()
-        )
-        if is_access_group:
-            resp = ssh.send_command(
-                f"REMOVEUSERFROMGROUP -N:{selected.username} -G:{group}", timeout=10,
-            )
-            if "error" in resp.lower():
-                console.print(f"[yellow][WARN][/yellow] Remove from {group}: {escape(resp.strip())}")
+    problem = accounts.level_change_problem(users, selected.username, new_level, me)
+    if problem:
+        console.print(f"[red][FAIL][/red] {escape(problem)}. Nothing was sent.")
+        return
+    if accounts.is_admin(selected) or new_level != accounts.ADMIN_LEVEL:
+        _warn_if_admins_unknown(users)
 
-    # Add to new group
-    new_group = _LEVEL_TO_GROUP.get(new_level, new_level)
+    # Into the new group first.  If this fails nothing has been taken away.
+    new_group = _LEVEL_TO_GROUP[new_level]
     resp = ssh.send_command(
         f"ADDUSERTOGROUP -N:{selected.username} -G:{new_group}", timeout=10,
     )
-    if "error" in resp.lower():
-        console.print(f"[red][FAIL][/red] {escape(resp.strip())}")
-    else:
-        console.print(f"[green][OK][/green] '{selected.username}' is now {new_level}.")
+    problem = accounts.reply_problem(resp)
+    if problem:
+        console.print(f"[red][FAIL][/red] {escape(problem)}")
+        console.print(f"[dim]'{escape(selected.username)}' was left as it was.[/dim]")
+        return
+
+    # Only now out of the old ones.
+    still_in: list[str] = []
+    for group in accounts.access_groups_to_leave(selected, new_level):
+        resp = ssh.send_command(
+            f"REMOVEUSERFROMGROUP -N:{selected.username} -G:{group}", timeout=10,
+        )
+        problem = accounts.reply_problem(resp)
+        if problem:
+            still_in.append(group)
+            console.print(f"[yellow][WARN][/yellow] Remove from {escape(group)}: "
+                          f"{escape(problem)}")
+
+    if still_in:
+        console.print(
+            f"[red][FAIL][/red] '{escape(selected.username)}' was added to "
+            f"{new_group} but is still in {', '.join(still_in)}, so it keeps "
+            "that access as well. Check with List Users.")
+        return
+    after = accounts.find_user(_list_users_from_device(ssh), selected.username)
+    if after is not None and after.access_level and after.access_level != new_level:
+        console.print(
+            f"[yellow][WARN][/yellow] The commands were accepted, but the device "
+            f"lists '{escape(selected.username)}' as {escape(after.access_level)}. "
+            "Check with List Users.")
+        return
+    console.print(f"[green][OK][/green] '{selected.username}' is now {new_level}.")
 
 
-def _account_reset_password(ssh: "CrestronSSH") -> None:
-    """Reset a user's password."""
+def _account_reset_password(ssh: "CrestronSSH", me: str = "") -> str | None:
+    """Reset a user's password.
+
+    Returns the new password when it is the logged-in account's own, so
+    the caller stops offering the old one (a stale password is a failed
+    login, and failed logins lock the account).
+    """
     with console.status("Reading users…", spinner="dots"):
         users = _list_users_from_device(ssh)
     if not users:
         console.print("[dim]No users found.[/dim]")
-        return
+        return None
 
     choices = [questionary.Choice(u.username, value=u.username) for u in users]
     username = questionary.select("Select user:", choices=choices).ask()
     if not username:
-        return
+        return None
 
-    password = questionary.password("New password:").ask()
+    own = accounts.same_user(username, me)
+    if own:
+        console.print(
+            "[yellow][WARN][/yellow] This is the account you are logged in "
+            "with. The new password applies from your next login.")
+
+    password = _ask_new_password("New password:")
     if not password:
-        return
-    confirm_pw = questionary.password("Confirm password:").ask()
-    if password != confirm_pw:
-        console.print("[red][FAIL][/red] Passwords do not match.")
-        return
+        return None
 
     resp = ssh.send_command(
         f"RESETPASSWORD -N:{username} -P:{password}", timeout=10,
     )
-    if "error" in resp.lower():
-        console.print(f"[red][FAIL][/red] {escape(resp.strip())}")
-    else:
-        console.print(f"[green][OK][/green] Password reset for '{username}'.")
+    if not _account_reply_ok(resp, f"Password reset for '{username}'."):
+        return None
+    return password if own else None
 
 
 def _account_manage_pubkey(ssh: "CrestronSSH", config: Config,
@@ -3620,10 +3657,7 @@ def _account_manage_pubkey(ssh: "CrestronSSH", config: Config,
     resp = ssh.send_command(
         f"ADDPUBKEYTOUSER -N:{username} -K:{key_path.name}", timeout=10,
     )
-    if "error" in resp.lower():
-        console.print(f"[red][FAIL][/red] {escape(resp.strip())}")
-    else:
-        console.print(f"[green][OK][/green] Public key registered for '{username}'.")
+    _account_reply_ok(resp, f"Public key registered for '{username}'.")
 
     # Clean up temp file if it was downloaded from a URL
     import tempfile
@@ -3737,11 +3771,13 @@ def _flow_account_mgmt(config: Config, host: str | None = None,
                 elif choice == "create":
                     _account_create_user(ssh)
                 elif choice == "delete":
-                    _account_delete_user(ssh)
+                    _account_delete_user(ssh, me=username)
                 elif choice == "level":
-                    _account_change_level(ssh)
+                    _account_change_level(ssh, me=username)
                 elif choice == "password":
-                    _account_reset_password(ssh)
+                    changed = _account_reset_password(ssh, me=username)
+                    if changed:
+                        password = changed
                 elif choice == "pubkey":
                     _account_manage_pubkey(ssh, config, host, username, password)
                 elif choice == "locked":
