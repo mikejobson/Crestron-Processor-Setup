@@ -9,7 +9,7 @@ import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path as _Path
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 try:
@@ -30,7 +30,7 @@ from rich.text import Text
 
 from .config import load_config, save_config
 from .discovery import discover_devices, print_device_table
-from .firmware import cache_info, clear_cache, download_firmware, download_firmware_quiet, find_local_firmware
+from .firmware import cache_info, clear_cache, download_firmware, find_local_firmware
 from .models import CommonSettings, Config, Device, NetworkConfig, Profile, SKIP, resolve_profile
 from .provisioning import (
     DeviceResult,
@@ -38,6 +38,7 @@ from .provisioning import (
     _StepTracker,
     _show_dry_run_results,
     first_boot_web_ports,
+    install_firmware,
     provision_device,
     restore_device,
     upload_program,
@@ -538,6 +539,8 @@ def _flow_discover(config: Config) -> Config:
     program_path: str = ""
     project_path: str = ""
     slot: int = 1
+    # The config for this run only; the firmware answer is never saved.
+    run_config = config
 
     if action in ("provision", "dry_run"):
         # Network configuration per device
@@ -559,11 +562,18 @@ def _flow_discover(config: Config) -> Config:
                     if net:
                         dev.network = net
 
-        # Check firmware availability for unique models
+        asked = _ask_firmware(config)
+        if asked is None:
+            return config
+        run_config = asked
+
+        # Fetch the packages up front, once per model, so the parallel run
+        # does not start with every device waiting on the same download.
         models_with_url: set[str] = set()
-        for dev in selected_devices:
-            if dev.model and config.firmware_urls.get(dev.model.upper()):
-                models_with_url.add(dev.model.upper())
+        if run_config.install_firmware and action == "provision":
+            for dev in selected_devices:
+                if dev.model and config.firmware_urls.get(dev.model.upper()):
+                    models_with_url.add(dev.model.upper())
 
         if models_with_url:
             # Show current local firmware status per model
@@ -711,10 +721,10 @@ def _flow_discover(config: Config) -> Config:
             device_profiles[0] if device_profiles else profile_name
         )
         if action == "provision":
-            provision_device(dev, username, password, config, console,
+            provision_device(dev, username, password, run_config, console,
                              profile_name=effective_profile)
         elif action == "dry_run":
-            provision_device(dev, username, password, config, console,
+            provision_device(dev, username, password, run_config, console,
                              dry_run=True, profile_name=effective_profile)
         elif action == "program":
             host = dev.ip or dev.hostname
@@ -739,7 +749,7 @@ def _flow_discover(config: Config) -> Config:
     # ── Multiple devices: run in parallel with combined display ────────
     device_results = _run_parallel(
         action, selected_devices, username, password,
-        config, program_path, slot, profile_name=profile_name,
+        run_config, program_path, slot, profile_name=profile_name,
         device_profiles=device_profiles, project_path=project_path,
     )
     _show_parallel_summary(device_results, config)
@@ -1004,11 +1014,15 @@ def _flow_manual_setup(config: Config) -> None:
     if config.profiles:
         profile_name = _prompt_profile_selection(config)
 
+    run_config = _ask_firmware(config)
+    if run_config is None:
+        return
+
     if mode == "provision" and not _confirm_provision(1):
         return
 
     provision_device(
-        device, username, password, config, console,
+        device, username, password, run_config, console,
         dry_run=(mode == "dry_run"),
         profile_name=profile_name,
     )
@@ -1118,6 +1132,9 @@ def _flow_batch_provision(config: Config) -> Config:
     console.print()
 
     action = "dry_run" if mode == "dry_run" else "provision"
+    run_config = _ask_firmware(config)
+    if run_config is None:
+        return config
     if action == "provision" and not _confirm_provision(len(devices)):
         return config
 
@@ -1127,7 +1144,7 @@ def _flow_batch_provision(config: Config) -> Config:
 
     # Run in parallel using existing infrastructure
     device_results = _run_parallel_batch(
-        action, devices, device_creds, device_profiles, config,
+        action, devices, device_creds, device_profiles, run_config,
     )
     _show_parallel_summary(device_results, config)
     return config
@@ -1472,12 +1489,12 @@ def _flow_firmware_audit(config: Config) -> None:
     from dataclasses import dataclass
 
     from .firmware import (
-        _parse_puf_metadata,
-        find_local_firmware,
+        is_version,
+        locate_firmware,
         query_firmware_server,
         version_compare,
     )
-    from .ssh import CrestronSSH, sftp_upload
+    from .ssh import CrestronSSH
 
     _header("Firmware Audit")
     devices = discover_devices(config, console)
@@ -1533,49 +1550,49 @@ def _flow_firmware_audit(config: Config) -> None:
         source: str = ""  # where available firmware was found
         status: str = ""
         detail: str = ""
+        # True only when the version was read from the device itself, with
+        # a working login, during this audit.  Firmware is never offered to
+        # a device that is not verified.
+        verified: bool = False
 
     def _audit_device(dev: Device) -> _AuditResult:
         host = dev.ip or dev.hostname
         result = _AuditResult(device=dev)
 
-        # First-boot devices: use discovery version only
+        # A first-boot device has no account to log in with.  Its version
+        # is whatever discovery reported, and it cannot be updated from here.
         if dev.is_first_boot:
             result.current_version = dev.firmware_version or ""
-            if not result.current_version:
-                result.status = "first-boot"
-                result.detail = "First boot — no version"
-                return result
-            result.detail = "first boot (discovery version)"
-        else:
-            # SSH in to get the full PUF version from VER -V
-            try:
-                with CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth) as ssh:
-                    if not dev.model:
-                        dev.model = ssh.model
-                    ver_output = ssh.send_command("VER -V", timeout=20)
-                    for line in ver_output.splitlines():
-                        if "PUF:" in line.upper() and "PUFEXEC" not in line.upper():
-                            m = re.search(r"PUF:\s*([\d.]+)", line, re.IGNORECASE)
-                            if m:
-                                result.current_version = m.group(1)
-                                break
-            except Exception as e:
-                # Fall back to discovery version if SSH fails
-                if dev.firmware_version:
-                    result.current_version = dev.firmware_version
-                    result.detail = "version from discovery (SSH failed)"
-                else:
-                    result.status = "error"
-                    result.detail = str(e)[:40]
-                    return result
+            result.status = "first-boot"
+            result.detail = "First boot — provision it first"
+            return result
 
-        if not result.current_version:
+        # SSH in to get the full PUF version from VER -V
+        try:
+            with CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth) as ssh:
+                if not dev.model:
+                    dev.model = ssh.model
+                ver_output = ssh.send_command("VER -V", timeout=20)
+                for line in ver_output.splitlines():
+                    if "PUF:" in line.upper() and "PUFEXEC" not in line.upper():
+                        m = re.search(r"PUF:\s*([\d.]+)", line, re.IGNORECASE)
+                        if m:
+                            result.current_version = m.group(1)
+                            break
+        except Exception as e:
+            # No login, no update.  The discovery version is shown for
+            # information but is not the same number as the PUF version.
             result.current_version = dev.firmware_version or ""
+            result.status = "error"
+            result.detail = f"Login failed: {str(e)[:60]}"
+            return result
 
-        if not result.current_version:
+        if not is_version(result.current_version):
+            result.current_version = dev.firmware_version or ""
             result.status = "unknown"
             result.detail = "Could not read version"
             return result
+        result.verified = True
 
         # Find available firmware — check server API first (version only, no download)
         fw_model = dev.model or ""
@@ -1591,27 +1608,23 @@ def _flow_firmware_audit(config: Config) -> None:
         # 1. Check firmware server API for version (no download needed)
         if config.firmware_server:
             server_info = query_firmware_server(fw_model, config.firmware_server)
-            if server_info:
+            if server_info and is_version(server_info.version):
                 fw_version = server_info.version
                 fw_source = "server"
 
-        # 2. Check local files
+        # 2. Local files, then a download (one per model, checked on arrival)
         if not fw_version:
-            fw_path, fw_version = find_local_firmware(fw_model, config)
-            if fw_version:
-                fw_source = "local"
-
-        # 3. Try downloading quietly
-        if not fw_version:
-            fw_path, _dl_msg = download_firmware_quiet(fw_model, config)
+            fw_path, fw_version, message = locate_firmware(fw_model, config)
             if fw_path:
-                fw_version, _ = _parse_puf_metadata(fw_path)
-                # download_firmware_quiet tries server first, then direct URL
-                fw_source = "downloaded"
+                fw_source = "local" if message == "local" else "downloaded"
+            else:
+                result.status = "unknown"
+                result.detail = message or "No firmware available"
+                return result
 
-        if not fw_version:
+        if not is_version(fw_version):
             result.status = "unknown"
-            result.detail = "No firmware available"
+            result.detail = "Available firmware has no readable version"
             return result
 
         result.available_version = fw_version
@@ -1629,10 +1642,14 @@ def _flow_firmware_audit(config: Config) -> None:
         return result
 
     results: list[_AuditResult] = []
-    with ThreadPoolExecutor(max_workers=min(len(devices), 8)) as pool:
+    with ThreadPoolExecutor(max_workers=_parallel_workers(len(devices))) as pool:
         futures = {pool.submit(_audit_device, dev): dev for dev in devices}
         for future in as_completed(futures):
-            results.append(future.result())
+            try:
+                results.append(future.result())
+            except Exception as exc:  # one device must not end the audit
+                results.append(_AuditResult(
+                    device=futures[future], status="error", detail=str(exc)[:60]))
 
     # Sort: updates first, then first-boot, then errors, then up-to-date
     status_order = {"update-available": 0, "first-boot": 1, "error": 2, "unknown": 3, "newer": 4, "up-to-date": 5}
@@ -1686,12 +1703,13 @@ def _flow_firmware_audit(config: Config) -> None:
             status = "[yellow]⚠ First Boot[/yellow]"
         elif r.status == "error":
             available = "—"
-            status = f"[red]✗ {r.detail}[/red]"
+            status = f"[red]✗ {escape(r.detail)}[/red]"
         else:
             available = "—"
-            status = f"[dim]{r.detail}[/dim]"
+            status = f"[dim]{escape(r.detail)}[/dim]"
 
-        table.add_row(host, model, current, available, source, status)
+        table.add_row(escape(host), escape(model), escape(current), available,
+                      source, status)
 
     console.print(table)
     console.print()
@@ -1712,8 +1730,13 @@ def _flow_firmware_audit(config: Config) -> None:
     console.print()
 
     # Offer to update devices that have firmware available
-    updatable = [r for r in results if r.status == "update-available"]
-    up_to_date_with_fw = [r for r in results if r.status in ("up-to-date", "newer") and r.available_version]
+    # Only devices whose version was read over a working login are offered.
+    updatable = [r for r in results
+                 if r.status == "update-available" and r.verified]
+    up_to_date_with_fw = [
+        r for r in results
+        if r.status in ("up-to-date", "newer") and r.available_version and r.verified
+    ]
     forceable = updatable + up_to_date_with_fw
 
     if not forceable:
@@ -1768,6 +1791,23 @@ def _flow_firmware_audit(config: Config) -> None:
             _pause()
             return
 
+    downgrades = [r for r in targets if r.status == "newer"]
+    if downgrades:
+        console.print(
+            f"[yellow][WARN][/yellow] {len(downgrades)} selected device(s) run "
+            "firmware [bold]newer[/bold] than the package. Forcing it is a downgrade."
+        )
+    console.print(
+        f"[yellow][WARN][/yellow] {len(targets)} device(s) will restart to "
+        "install firmware. A room in use will go down."
+    )
+    if not questionary.confirm(
+        f"Push firmware to {len(targets)} device(s) now?", default=False,
+    ).ask():
+        console.print("[dim]Cancelled — no device was changed.[/dim]")
+        _pause()
+        return
+
     # Download firmware files as needed, then upload to each device
     console.print()
 
@@ -1779,30 +1819,16 @@ def _flow_firmware_audit(config: Config) -> None:
         host = r.device.ip or r.device.hostname
         model = (r.device.model or "").upper()
 
-        # Find or download the firmware file
-        fw_path, fw_ver = find_local_firmware(model, config)
+        fw_path, fw_ver, message = locate_firmware(model, config)
         if not fw_path:
-            fw_path, dl_msg = download_firmware_quiet(model, config)
-            if not fw_path:
-                return host, False, f"No firmware file: {dl_msg}"
-            fw_ver, _ = _parse_puf_metadata(fw_path)
+            return host, False, f"No firmware file: {message}"
 
-        # Upload via SFTP
-        if not sftp_upload(
-            host, username, password, str(fw_path), "/firmware",
-            use_key_auth=config.ssh_key_auth,
-        ):
-            return host, False, "SFTP upload failed"
-
-        # Trigger firmware install
-        try:
-            with CrestronSSH(host, username, password, use_key_auth=config.ssh_key_auth) as ssh:
-                ssh.send_command("PUF", timeout=60)
-        except Exception:
-            pass  # PUF triggers reboot — connection drops
-
-        ver_label = fw_ver or (fw_path.name if fw_path else "?")
-        return host, True, f"v{ver_label} uploaded — installing (device will reboot)"
+        started, detail = install_firmware(
+            host, username, password, fw_path, use_key_auth=config.ssh_key_auth)
+        if not started:
+            return host, False, detail
+        ver_label = fw_ver or fw_path.name
+        return host, True, f"v{ver_label} — {detail}"
 
     from concurrent.futures import ThreadPoolExecutor, as_completed as _as_completed
 
@@ -1810,17 +1836,22 @@ def _flow_firmware_audit(config: Config) -> None:
         f"Updating {len(targets)} device(s)…", spinner="dots",
     ):
         update_futures = {}
-        with ThreadPoolExecutor(max_workers=min(len(targets), 8)) as pool:
+        with ThreadPoolExecutor(max_workers=_parallel_workers(len(targets))) as pool:
             for r in targets:
                 update_futures[pool.submit(_update_device, r)] = r
             update_results: list[tuple[str, bool, str]] = []
             for fut in _as_completed(update_futures):
-                update_results.append(fut.result())
+                try:
+                    update_results.append(fut.result())
+                except Exception as exc:
+                    failed = update_futures[fut].device
+                    update_results.append(
+                        (failed.ip or failed.hostname, False, str(exc)[:80]))
 
     console.print()
     for host, ok, detail in sorted(update_results, key=lambda x: x[0]):
         tag = "[green][OK][/green]" if ok else "[red][FAIL][/red]"
-        console.print(f"  {tag} {host:<17} {detail}")
+        console.print(f"  {tag} {escape(host):<17} {escape(detail)}")
     console.print()
 
     _pause()
@@ -4093,6 +4124,23 @@ def _delete_profile(config: Config) -> Config:
 # --------------------------------------------------------------------------- #
 #  Helpers
 # --------------------------------------------------------------------------- #
+
+
+def _ask_firmware(config: Config) -> Config | None:
+    """Ask whether this run may install firmware.
+
+    Returns a copy of ``config`` carrying the answer for this run only, or
+    None if the question was cancelled.  The default answer is No unless
+    ``install_firmware`` is set in the config.
+    """
+    answer = questionary.confirm(
+        "Also install newer firmware where one is available? "
+        "(an updated device restarts a second time)",
+        default=config.install_firmware,
+    ).ask()
+    if answer is None:
+        return None
+    return replace(config, install_firmware=bool(answer))
 
 
 def _confirm_provision(count: int) -> bool:

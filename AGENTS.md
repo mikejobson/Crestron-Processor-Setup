@@ -36,13 +36,13 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 2. **Public Key Upload** — SFTP `.pub` to `/user/`
 3. **Configuration** — 12 CLI commands (ADDPUBKEYTOUSER, TIMEZONE, TIMEDATE, SNTP, ports, lockout, FIPS, VER -V)
 4. **Reboot** — Send REBOOT, poll ping + SSH (300s timeout)
-5. **Firmware Upload** — Version comparison + SFTP `.puf` to `/firmware/`
+5. **Firmware Upload** — opt-in (`Config.install_firmware`, asked per run). `firmware.plan_firmware()` decides; `provisioning.install_firmware()` sends it
 
 **Bulk common settings**: `provisioning.apply_common_settings()` pushes a `CommonSettings` bundle (DNS, NTP, timezone, ports, lockout, FIPS) to one device over a single SSH session; `cli._flow_bulk_apply_settings()` fans it out. `CommonSettings` deliberately has **no** IP/mask/gateway/hostname fields — per-device identity stays on `NetworkConfig` and the provisioning flow. `build_common_setting_commands()` and `parse_dns_servers()` are pure and unit-tested; only fields that are not `None` produce commands.
 
 **Batch files**: `batch.py` (`load_batch()`) reads and validates a CSV/YAML device list before anything is contacted. It refuses, with row numbers, anything it would otherwise have to guess at: a username without a password (or the reverse), a YAML value that is not text, an unknown column or profile, a duplicate host. `cli._flow_batch_provision()` never fills half a row from the shared credentials.
 
-**Firmware**: `firmware.py` downloads from per-model URLs configured in YAML, caches in `~/.cache/crestron-setup/firmware/`, falls back to a local firmware directory.
+**Firmware**: `firmware.py` downloads from per-model URLs configured in YAML, caches in `~/.cache/crestron-setup/firmware/`, falls back to a local firmware directory. Every download goes through `_fetch()` (temp file, hash, archive check, then rename). `plan_firmware()` is the single place that decides whether a device gets firmware: both versions must pass `is_version()` and the package must be strictly newer. "Cannot tell" always means leave it alone.
 
 **Config**: `config.py` loads from `~/.config/crestron-setup/config.yaml` (macOS/Linux) or `%APPDATA%\crestron-setup\config.yaml` (Windows). A local `config.yaml` takes priority.
 
@@ -72,6 +72,7 @@ The Crestron CLI is **not** a standard shell — it uses a custom `MODEL>` promp
 - Anything that provisions (accounts, security settings, reboot) asks for confirmation first (`cli._confirm_provision`), defaulting to No. Dry run needs none.
 - **Failed logins lock accounts out.** Use `ssh.probe_login()` (or `provisioning._login_state()`), which tells `LOGIN_REFUSED` from `LOGIN_UNREACHABLE`. A refused login is tried once and never polled; only an unreachable device may be retried. `_connect_client()` never offers an empty password and never dials an unreachable host twice.
 - The first-boot account is created only on a device positively identified as first boot (`provisioning._establish_account`), never as a guess because a login failed, and never with an empty password. `Device.first_boot_checked` records that the check has run so it is not repeated.
+- Firmware is never pushed implicitly. Do not add a path that installs firmware without the operator opting in, on a device whose version was not read over a working login, or from a file that has not passed `firmware_file_problem()`. File names from a server go through `safe_firmware_name()`.
 - Never check first-boot state in a serial loop over discovered devices — use `CrestronFirstBoot.check_first_boot_batch` (or `cli._check_first_boot_states`), which fans out across a thread pool with a per-device time budget.
 
 ## Testing

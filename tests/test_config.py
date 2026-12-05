@@ -156,3 +156,24 @@ def test_example_config_loads_without_falling_back_to_defaults(isolated_config):
     assert cfg.discovery_probe_workers == discovery["probe_workers"]
     assert cfg.timezone == str(example["timezone"])
     assert cfg.ntp_server == example["ntp_server"]
+
+
+# ── firmware is opt-in ───────────────────────────────────────────────────── #
+
+
+def test_firmware_install_is_off_by_default(isolated_config):
+    assert load_config().install_firmware is False
+
+
+@pytest.mark.parametrize("value, expected", [
+    (True, True), (False, False), ("yes", False), ("true", False), (1, False),
+])
+def test_only_a_real_true_turns_firmware_install_on(isolated_config, value, expected):
+    _write(isolated_config, {"install_firmware": value})
+    assert load_config().install_firmware is expected
+
+
+def test_firmware_install_survives_a_save(isolated_config):
+    save_config(Config(install_firmware=True))
+    saved = yaml.safe_load((isolated_config / "saved" / "config.yaml").read_text())
+    assert saved["install_firmware"] is True

@@ -196,6 +196,7 @@ def load_config() -> Config:
         last_project_file=data.get("last_project_file", ""),
         firmware_urls=_parse_firmware_urls(data.get("firmware_urls")),
         firmware_server=data.get("firmware_server", ""),
+        install_firmware=data.get("install_firmware", False) is True,
         dns_servers=_parse_dns_servers(data.get("dns_servers")),
         discovery_timeout=int(discovery.get("timeout", 5)),
         discovery_broadcast_count=int(discovery.get("broadcast_count", 3)),
@@ -251,6 +252,7 @@ def save_config(config: Config) -> Path:
 
     if config.firmware_server:
         data["firmware_server"] = config.firmware_server
+    data["install_firmware"] = config.install_firmware
 
     if config.dns_servers:
         data["dns_servers"] = list(config.dns_servers)
