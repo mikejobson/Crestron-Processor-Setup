@@ -121,6 +121,68 @@ def test_probe_login_tells_refused_from_unreachable(monkeypatch, outcome, expect
     assert client.closed
 
 
+class _Transport:
+    """What paramiko leaves behind once the peer has sent its SSH banner."""
+
+    remote_version = "SSH-2.0-CrestronSSH"
+
+
+def _answering_client(error):
+    client = RecordingClient(error)
+    client.get_transport = lambda: _Transport()
+    return client
+
+
+def test_a_login_that_got_an_answer_but_no_verdict_says_why(monkeypatch):
+    # Seen on a bench MC4: the SSH agent waited for an approval nobody gave,
+    # and the report said "No SSH answer" about a device that had answered.
+    client = _answering_client(paramiko.SSHException("key cannot be used for signing"))
+    monkeypatch.setattr(ssh.paramiko, "SSHClient", lambda: client)
+
+    state = probe_login("h", "admin", "pw", use_key_auth=True)
+
+    assert state == LOGIN_UNREACHABLE, "it must still be safe to poll"
+    assert "key cannot be used for signing" in state.reason
+    assert "agent" in state.reason
+    assert len(client.calls) == 1, "the device was dialled again"
+
+
+def test_the_agent_is_not_blamed_when_keys_are_not_in_use(monkeypatch):
+    client = _answering_client(EOFError())
+    monkeypatch.setattr(ssh.paramiko, "SSHClient", lambda: client)
+
+    state = probe_login("h", "admin", "pw")
+
+    assert state.reason == "the device closed the connection"
+
+
+@pytest.mark.parametrize("transport", [None, type("T", (), {"remote_version": ""})()])
+def test_a_device_that_never_spoke_ssh_has_no_reason(monkeypatch, transport):
+    client = RecordingClient(OSError("timed out"))
+    client.get_transport = lambda: transport
+    monkeypatch.setattr(ssh.paramiko, "SSHClient", lambda: client)
+
+    state = probe_login("h", "admin", "pw", use_key_auth=True)
+
+    assert state == LOGIN_UNREACHABLE
+    assert state.reason == ""
+
+
+@pytest.mark.parametrize("outcome", [None, paramiko.AuthenticationException("bad")])
+def test_a_login_with_a_verdict_has_no_reason(monkeypatch, outcome):
+    client = _answering_client(outcome)
+    monkeypatch.setattr(ssh.paramiko, "SSHClient", lambda: client)
+
+    assert probe_login("h", "admin", "pw").reason == ""
+
+
+def test_a_long_error_is_cut_short(monkeypatch):
+    client = _answering_client(paramiko.SSHException("x" * 500))
+    monkeypatch.setattr(ssh.paramiko, "SSHClient", lambda: client)
+
+    assert len(probe_login("h", "admin", "pw").reason) <= 160
+
+
 # ── first-boot check on a moved web port ──────────────────────────────── #
 
 
@@ -325,6 +387,16 @@ def test_an_unreachable_device_is_not_probed_further(phase1):
     result, calls = phase1([LOGIN_UNREACHABLE])
     assert not result.ok
     assert "No SSH answer" in result.detail
+    assert calls == {"login": 1, "first_boot": 0, "create": 0}
+
+
+def test_a_device_that_answered_is_not_reported_as_no_answer(phase1):
+    state = ssh._login_state(LOGIN_UNREACHABLE, "Authentication timeout")
+    result, calls = phase1([state])
+    assert not result.ok
+    assert "answered on SSH" in result.detail
+    assert "Authentication timeout" in result.detail
+    assert "No SSH answer" not in result.detail
     assert calls == {"login": 1, "first_boot": 0, "create": 0}
 
 

@@ -1771,6 +1771,11 @@ def _login_failure(state: str, username: str) -> str:
                 "password. Not retried, so the account is not locked out")
     if state == LOGIN_KEY_CHANGED:
         return HOST_KEY_CHANGED_TEXT[0].upper() + HOST_KEY_CHANGED_TEXT[1:]
+    reason = getattr(state, "reason", "")
+    if reason:
+        # Something spoke SSH on the address, so "no answer" would send the
+        # operator to check a cable that is fine.
+        return f"The device answered on SSH but the login did not finish — {reason}"
     return "No SSH answer — check the address, cabling and that SSH is enabled"
 
 
