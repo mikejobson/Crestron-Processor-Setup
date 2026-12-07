@@ -161,6 +161,49 @@ LOGIN_UNREACHABLE = "unreachable"
 LOGIN_KEY_CHANGED = "key-changed"
 
 
+class LoginState(str):
+    """A ``LOGIN_*`` value that can also say why a login did not complete.
+
+    It compares equal to the plain constant, so callers test it as before.
+    ``reason`` is set only for LOGIN_UNREACHABLE when the device *did* answer
+    as an SSH server and the login then ended without a verdict — an SSH
+    agent that was not approved in time, a session dropped mid-login.
+    """
+
+    reason: str = ""
+
+
+def _login_state(value: str, reason: str = "") -> LoginState:
+    state = LoginState(value)
+    state.reason = reason
+    return state
+
+
+def _answered_reason(client: paramiko.SSHClient, exc: Exception,
+                     use_key_auth: bool) -> str:
+    """Why a login ended without a verdict, if the device answered at all.
+
+    "" when nothing spoke SSH on the address: that is a device that is off,
+    unplugged or still starting, and "no answer" describes it.
+    """
+    try:
+        transport = client.get_transport()
+    except Exception:
+        return ""
+    if transport is None or not getattr(transport, "remote_version", ""):
+        return ""
+    text = " ".join(str(exc).split())
+    if not text:
+        text = ("the device closed the connection" if isinstance(exc, EOFError)
+                else type(exc).__name__)
+    if len(text) > 160:
+        text = text[:157] + "…"
+    if use_key_auth:
+        text += ("; if your SSH agent asks for approval (1Password, "
+                 "Secretive), approve it and run again")
+    return text
+
+
 def new_client(first_boot: bool = False, probe: bool = False) -> paramiko.SSHClient:
     """An SSHClient that checks the device's host key (see ``hostkeys``).
 
@@ -857,20 +900,24 @@ def probe_login(host: str, username: str, password: str,
 
     Returns LOGIN_OK, LOGIN_REFUSED (the device answered and rejected the
     credentials), LOGIN_KEY_CHANGED (the host key is not the one recorded,
-    so no login was attempted) or LOGIN_UNREACHABLE (no SSH answer at all).
-    A caller that polls may only repeat LOGIN_UNREACHABLE.
+    so no login was attempted) or LOGIN_UNREACHABLE (the login got no
+    verdict).  A caller that polls may only repeat LOGIN_UNREACHABLE.
+
+    The value is a LoginState: when the device answered as an SSH server and
+    the login still got no verdict, its ``reason`` says what went wrong.
     """
     client = new_client()
     try:
         _connect_client(client, host, username, password,
                         timeout=timeout, use_key_auth=use_key_auth)
-        return LOGIN_OK
+        return _login_state(LOGIN_OK)
     except paramiko.AuthenticationException:
-        return LOGIN_REFUSED
+        return _login_state(LOGIN_REFUSED)
     except HostKeyChanged:
-        return LOGIN_KEY_CHANGED
-    except Exception:
-        return LOGIN_UNREACHABLE
+        return _login_state(LOGIN_KEY_CHANGED)
+    except Exception as exc:
+        return _login_state(LOGIN_UNREACHABLE,
+                            _answered_reason(client, exc, use_key_auth))
     finally:
         client.close()
 
