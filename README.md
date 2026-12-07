@@ -231,6 +231,8 @@ If you have a firmware server that exposes a JSON metadata API, set `firmware_se
 
 This enables version comparison without downloading the full firmware file, and verifies the SHA256 hash after download. The server is checked before falling back to per-model `firmware_urls`.
 
+A server on its own is enough: no `firmware_urls` entries are needed. **Download Firmware** then asks you to type the model (models that also have a direct URL are offered as a list).
+
 Downloads are written to a temporary file and only moved into the cache once they are complete, match the hash (when the server gives one) and open as a firmware package. A download that is cut short, or a sign-in page served in place of the file, is discarded. A package that names the models it is for is never sent to a different model.
 
 ### Batch Provisioning
