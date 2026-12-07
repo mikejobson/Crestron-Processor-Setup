@@ -75,6 +75,144 @@ def test_https_check_returns_none_on_transport_error(fake_https, exc):
     assert ssh._check_first_boot_https("h") is None
 
 
+# ── the banner page: the web root is the same on every device ────────────── #
+
+# What a real out-of-box unit and a provisioned MC4 both serve at "/".
+BANNER = '''<html><body><script src="resources/scripts.js"></script><script>
+var redirectUrl = "/index_device.html";
+window.onload = function () { client.get('/bannercontents.txt', function (r) {
+  window.location.href = redirectUrl; }); }
+</script></body></html>'''
+
+
+@pytest.fixture
+def web(monkeypatch):
+    """A device's web server: ``pages`` maps a path to a response or error."""
+
+    def _set(pages):
+        asked: list[str] = []
+
+        def _get(url, **kwargs):
+            path = "/" + url.split("/", 3)[3]
+            asked.append(path)
+            result = pages.get(path, FakeResponse(url, "not found", 404))
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        monkeypatch.setattr(ssh.httpx, "get", _get)
+        return asked
+
+    return _set
+
+
+def test_a_first_boot_device_behind_a_banner_page_is_recognised(web):
+    # Seen on a real unit: "/" was a 200 with no mention of createUser, so the
+    # device was called provisioned and the SSH check was skipped as well.
+    asked = web({
+        "/": FakeResponse("https://h/", BANNER),
+        "/index_device.html": FakeResponse("https://h/createUser.html", "<html>new</html>"),
+    })
+
+    assert ssh._check_first_boot_https("h") is True
+    assert asked == ["/", "/index_device.html"]
+
+
+def test_a_provisioned_device_behind_a_banner_page_is_still_provisioned(web):
+    web({
+        "/": FakeResponse("https://h/", BANNER),
+        "/index_device.html": FakeResponse("https://h/userlogin.html", "<html>log in</html>"),
+    })
+
+    assert ssh._check_first_boot_https("h") is False
+
+
+def test_the_page_the_banner_names_is_the_one_followed(web):
+    asked = web({
+        "/": FakeResponse("https://h/", BANNER.replace("/index_device.html", "/index.html")),
+        "/index.html": FakeResponse("https://h/createUser.html", ""),
+    })
+
+    assert ssh._check_first_boot_https("h") is True
+    assert asked == ["/", "/index.html"]
+
+
+def test_a_banner_whose_onward_page_cannot_be_read_is_inconclusive(web):
+    # "Provisioned" here would skip the SSH check on what may be a new device.
+    web({
+        "/": FakeResponse("https://h/", BANNER),
+        "/index_device.html": httpx.ReadTimeout("slow"),
+    })
+
+    assert ssh._check_first_boot_https("h") is None
+
+
+def test_an_ordinary_page_is_provisioned_even_if_the_second_look_fails(web):
+    web({
+        "/": FakeResponse("https://h/dashboard", "<html>a program's page</html>"),
+        "/index_device.html": httpx.ReadTimeout("slow"),
+    })
+
+    assert ssh._check_first_boot_https("h") is False
+
+
+def test_a_web_server_that_is_not_the_devices_own_reads_as_provisioned(web):
+    # A provisioned MC4 whose program serves :443: "/" works, the rest is 404.
+    web({"/": FakeResponse("https://h/dashboard", "<html>a program's page</html>")})
+
+    assert ssh._check_first_boot_https("h") is False
+
+
+def test_a_first_boot_root_needs_no_second_request(web):
+    asked = web({"/": FakeResponse("https://h/createUser.html", "")})
+
+    assert ssh._check_first_boot_https("h") is True
+    assert asked == ["/"]
+
+
+def test_the_onward_page_is_asked_on_the_same_port(monkeypatch):
+    urls: list[str] = []
+
+    def _get(url, **kwargs):
+        urls.append(url)
+        return FakeResponse(url, BANNER)
+
+    monkeypatch.setattr(ssh.httpx, "get", _get)
+    ssh._check_first_boot_https("h", port=8443)
+
+    assert urls == ["https://h:8443/", "https://h:8443/index_device.html"]
+
+
+def test_both_requests_share_one_time_limit(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(ssh.time, "monotonic", lambda: clock[0])
+    asked: list[str] = []
+
+    def _get(url, **kwargs):
+        asked.append(url)
+        clock[0] += 3.9          # the root used nearly all of the 4 seconds
+        return FakeResponse(url, BANNER)
+
+    monkeypatch.setattr(ssh.httpx, "get", _get)
+
+    assert ssh._check_first_boot_https("h", timeout=4.0) is None
+    assert asked == ["https://h/"], "a second request was started with no time left"
+
+
+def test_a_banner_first_boot_device_is_found_without_an_ssh_login(monkeypatch, web,
+                                                                 all_ports_open):
+    calls = []
+    monkeypatch.setattr(ssh, "_check_first_boot_ssh",
+                        lambda *a, **k: calls.append(1) or False)
+    web({
+        "/": FakeResponse("https://h/", BANNER),
+        "/index_device.html": FakeResponse("https://h/createUser.html", ""),
+    })
+
+    assert CrestronFirstBoot.check_first_boot("h") is True
+    assert not calls
+
+
 # ── check_first_boot: staged probing ─────────────────────────────────────── #
 
 
