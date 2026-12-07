@@ -39,7 +39,14 @@ from .certificates import (
 )
 from .config import ConfigError, load_config, save_config, setting_problem
 from .discovery import discover_devices, print_device_table
-from .firmware import cache_info, clear_cache, download_firmware, find_local_firmware
+from .firmware import (
+    cache_info,
+    clear_cache,
+    download_firmware,
+    find_local_firmware,
+    has_download_source,
+    model_name_problem,
+)
 from .models import (
     HOST_KEYS_FIRST_BOOT,
     HOST_KEYS_OFF,
@@ -649,7 +656,7 @@ def _flow_discover(config: Config) -> Config:
         models_with_url: set[str] = set()
         if run_config.install_firmware and action == "provision":
             for dev in selected_devices:
-                if dev.model and config.firmware_urls.get(dev.model.upper()):
+                if dev.model and has_download_source(dev.model, config):
                     models_with_url.add(dev.model.upper())
 
         if models_with_url:
@@ -666,7 +673,9 @@ def _flow_discover(config: Config) -> Config:
                     )
 
             dl = questionary.confirm(
-                "Check for latest firmware from download URL?", default=True,
+"Check for the latest firmware from the "
+                + ("firmware server?" if config.firmware_server else "download URL?"),
+                default=True,
             ).ask()
             if dl:
                 for mdl in sorted(models_with_url):
@@ -1950,25 +1959,54 @@ def _flow_firmware_audit(config: Config) -> None:
 # --------------------------------------------------------------------------- #
 
 
+_OTHER_MODEL = "Another model…"
+
+
+def _ask_firmware_model(config: Config, available: list[str]) -> str | None:
+    """Which model to download for; None if the operator backs out.
+
+    A firmware server can serve any model, so with one configured the model
+    is typed in.  Models with a direct URL are offered as a list.
+    """
+    model: str | None = _OTHER_MODEL
+    if available:
+        choices = list(available)
+        if config.firmware_server:
+            choices.append(_OTHER_MODEL)
+        model = questionary.select(
+            "Select model to download firmware for:",
+            choices=choices + ["Cancel"],
+        ).ask()
+        if not model or model == "Cancel":
+            return None
+    if model != _OTHER_MODEL:
+        return model
+
+    typed = questionary.text(
+        "Model to download firmware for (e.g. CP4, MC4):",
+        validate=lambda text: model_name_problem(text) or True,
+    ).ask()
+    if not typed or model_name_problem(typed):
+        return None
+    return typed.strip().upper()
+
+
 def _flow_firmware(config: Config) -> None:
     """Download firmware for a specific model."""
     _header("Download Firmware")
     available = list(config.firmware_urls.keys())
-    if not available:
+    if not available and not config.firmware_server:
         console.print(
-            "[yellow]No firmware URLs configured.[/yellow]\n"
-            "Add entries under firmware_urls in your config.yaml.\n"
+            "[yellow]No firmware source configured.[/yellow]\n"
+            "Set a firmware server (Settings → Edit a setting → Firmware Server URL)\n"
+            "or add entries under firmware_urls in your config.yaml.\n"
             "See config.example.yaml for the format."
         )
         _pause()
         return
 
-    model = questionary.select(
-        "Select model to download firmware for:",
-        choices=available + ["Cancel"],
-    ).ask()
-
-    if not model or model == "Cancel":
+    model = _ask_firmware_model(config, available)
+    if not model:
         return
 
     # Check for existing local firmware first

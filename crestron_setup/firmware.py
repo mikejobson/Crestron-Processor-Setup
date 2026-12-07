@@ -14,6 +14,7 @@ from urllib.parse import unquote
 
 import httpx
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import (
     BarColumn,
     DownloadColumn,
@@ -171,6 +172,31 @@ class FirmwareServerInfo:
     file_size: int
     download_url: str
     compatible_models: list[str]
+
+
+_MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,39}")
+
+
+def model_name_problem(name: str) -> str | None:
+    """Why ``name`` cannot be used as a model name, or None.
+
+    The name becomes a segment of the firmware server URL and part of a
+    file name, so it is held to what a device prints in its prompt.
+    """
+    if not name.strip():
+        return "Enter a model name, e.g. CP4"
+    if not _MODEL_NAME_RE.fullmatch(name.strip()):
+        return "A model name is letters, digits and hyphens only, e.g. CP4 or MC4-R"
+    return None
+
+
+def has_download_source(model: str, config: Config) -> bool:
+    """True if firmware for ``model`` could be downloaded: a firmware server
+    is configured, or the model has a direct URL."""
+    if config.firmware_server:
+        return True
+    source = config.firmware_urls.get(model.upper())
+    return bool(source and source.url)
 
 
 def query_firmware_server(
@@ -583,9 +609,11 @@ def download_firmware(
     per-model firmware_urls.  Returns the local path or None on failure.
     """
     # Try firmware server API first
+    offered = False
     if config.firmware_server:
         info = query_firmware_server(model, config.firmware_server)
         if info and info.download_url:
+            offered = True
             console.print(f"[cyan][INFO][/cyan] Firmware server: {model} v{info.version}")
             result, _msg = download_from_server(info, console=console)
             if result:
@@ -597,9 +625,14 @@ def download_firmware(
     if not source or not source.url:
         if not config.firmware_server:
             console.print(
-                f"[yellow][WARN][/yellow] No download URL configured for {model}.\n"
+                f"[yellow][WARN][/yellow] No download URL configured for {escape(model)}.\n"
                 "  Add one to your config.yaml under firmware_urls\n"
                 "  or set firmware_server for API-based downloads."
+            )
+        elif not offered:
+            console.print(
+                f"[yellow][WARN][/yellow] The firmware server has no firmware for "
+                f"{escape(model.upper())}, or could not be reached."
             )
         return None
 
