@@ -206,7 +206,8 @@ def test_a_provisioned_device_on_a_moved_port_is_not_logged_into(monkeypatch):
                         lambda *a, **k: ssh_calls.append(1) or False)
 
     assert CrestronFirstBoot.check_first_boot("h", web_ports=(8443,)) is False
-    assert fetched == ["https://h:8443/"]
+    # The root, then the page a banner would send a browser on to.
+    assert fetched == ["https://h:8443/", "https://h:8443/index_device.html"]
     assert not ssh_calls, "logged in as crestron on a provisioned device"
 
 

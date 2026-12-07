@@ -654,6 +654,17 @@ def _check_first_boot_ssh(host: str, timeout: float = FIRST_BOOT_SSH_TIMEOUT) ->
         client.close()
 
 
+# Newer firmware answers "/" with a logon-banner page that is the same on
+# every device and sends the browser on from JavaScript:
+#     var redirectUrl = "/index_device.html";
+_WEB_ONWARD_RE = re.compile(r"""redirectUrl\s*=\s*["'](/[A-Za-z0-9_./-]{1,80})["']""")
+_WEB_ONWARD_DEFAULT = "/index_device.html"
+
+
+def _says_first_boot(resp) -> bool:
+    return "createUser" in str(resp.url) or "createUser" in resp.text
+
+
 def _check_first_boot_https(host: str,
                             timeout: float = FIRST_BOOT_HTTPS_TIMEOUT,
                             port: int = 443) -> bool | None:
@@ -662,26 +673,45 @@ def _check_first_boot_https(host: str,
     Returns True when the UI redirects to /createUser.html, False when a
     normal page is served (definitively already provisioned), and None when
     the check is inconclusive and the SSH fallback should be tried.
+
+    The web root alone cannot always tell.  Where it is a banner page that
+    moves the browser on with JavaScript, the page it moves on to is fetched
+    as well: on first boot *that* one redirects to /createUser.html, and on
+    a provisioned device to the login page.
     """
+    deadline = time.monotonic() + timeout
     connect_timeout = min(timeout, max(PORT_PROBE_TIMEOUT * 2, 1.0))
-    try:
-        resp = httpx.get(
-            f"https://{host}/" if port == 443 else f"https://{host}:{port}/",
+    base = f"https://{host}" if port == 443 else f"https://{host}:{port}"
+
+    def fetch(path: str):
+        left = deadline - time.monotonic()
+        if left <= 0.2:
+            raise TimeoutError("no time left for the web check")
+        return httpx.get(
+            base + path,
             verify=False,
-            timeout=httpx.Timeout(timeout, connect=connect_timeout),
+            timeout=httpx.Timeout(left, connect=min(left, connect_timeout)),
             follow_redirects=True,
         )
+
+    try:
+        root = fetch("/")
+        if _says_first_boot(root):
+            return True
+        onward = _WEB_ONWARD_RE.search(root.text)
     except Exception:
         return None
 
     try:
-        if "createUser" in str(resp.url) or "createUser" in resp.text:
+        if _says_first_boot(fetch(onward.group(1) if onward else _WEB_ONWARD_DEFAULT)):
             return True
     except Exception:
-        return None
+        if onward:
+            # The root was only a banner; the page that decides was not read.
+            return None
     # A page served without the first-boot redirect means the device already
     # has an account; an error page tells us nothing.
-    return False if resp.status_code < 400 else None
+    return False if root.status_code < 400 else None
 
 
 def _read_until(channel: paramiko.Channel, markers: list[bytes],
